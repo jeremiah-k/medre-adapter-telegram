@@ -1,0 +1,52 @@
+import sys
+from importlib.metadata import entry_points
+
+import pytest
+from medre.config.model import GenericAdapterRuntimeConfig
+from medre.testing.fakes import assert_fake_contract
+
+from medre.adapters.telegram.config import TelegramConfig
+from medre.adapters.telegram.plugin import adapter_spec
+
+
+def test_installed_spec_and_fake_are_sdk_free():
+    entry = next(
+        ep for ep in entry_points(group="medre.adapters") if ep.name == "telegram"
+    )
+    spec = entry.load()()
+    sample = spec.sample_config.load()()
+    runtime = GenericAdapterRuntimeConfig.from_transport_dict(
+        "telegram_test",
+        dict(sample.config),
+        transport="telegram",
+        config_cls=spec.config.load(),
+    )
+    assert runtime.config.chat_allowlist == (sample.channel,)
+    assert spec == adapter_spec()
+    assert spec.support_secret_fields == ("bot_token",)
+    assert_fake_contract(spec)
+    assert "aiogram" not in sys.modules
+
+
+@pytest.mark.parametrize(
+    "channels",
+    [
+        (),
+        (True,),
+        ("001",),
+        ("0",),
+        ("1", "1"),
+        ("4503599627370496",),
+        ("123/2",),
+        ("-100/0",),
+    ],
+)
+def test_invalid_chat_allowlist(channels):
+    with pytest.raises(ValueError):
+        TelegramConfig("bridge", channels).validate()
+
+
+def test_token_is_absent_from_config_repr():
+    assert "example-secret" not in repr(
+        TelegramConfig("bridge", ("1",), "example-secret")
+    )
