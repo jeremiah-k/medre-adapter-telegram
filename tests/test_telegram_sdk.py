@@ -393,3 +393,47 @@ async def test_send_deadline_covers_the_full_sdk_call(bot, monkeypatch):
         bot.send_message.assert_awaited_once()
     finally:
         await adapter.stop()
+
+
+async def test_cancelled_native_send_checkpoints_uncertainty(bot):
+    from medre.core.contracts.delivery import DeferredHandoffFailed
+    from medre.core.events.delivery import DeliveryAttemptProvenance
+
+    async def poll(**kwargs):
+        if kwargs.get("timeout") == 1:
+            return []
+        await asyncio.Event().wait()
+
+    bot.get_updates.side_effect = poll
+    ctx = context(report_delivery_feedback=AsyncMock(return_value="committed"))
+    adapter = TelegramAdapter(TelegramConfig("telegram_bridge", (ADDRESS,), "secret"))
+    await adapter.start(ctx)
+    entered = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    bot.send_message.side_effect = stalled
+    provenance = DeliveryAttemptProvenance(
+        "source", "plan", "telegram_bridge", ADDRESS, "outbox", 1, "live"
+    )
+    result = RenderingResult(
+        "source", "telegram_bridge", ADDRESS, {"text": "hello"},
+        attempt_provenance=provenance,
+    )
+    sending = asyncio.create_task(adapter.deliver(result))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        sending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sending
+        ctx.report_delivery_feedback.assert_awaited_once()
+        feedback = ctx.report_delivery_feedback.await_args.args[0]
+        assert isinstance(feedback, DeferredHandoffFailed)
+        assert feedback.attempt_provenance == provenance
+        assert feedback.outcome == "permanent_failed"
+    finally:
+        sending.cancel()
+        await asyncio.gather(sending, return_exceptions=True)
+        await adapter.stop()

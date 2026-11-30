@@ -143,7 +143,30 @@ class TelegramAdapter(AdapterContract):
             )
         if self._session is None or not self._accepting:
             raise AdapterSendError("Telegram session is unavailable")
-        message = await self._session.send(chat, topic, text)
+        provenance = result.attempt_provenance
+        ctx = self.ctx
+        sink = ctx.report_delivery_feedback if ctx is not None else None
+        try:
+            message = await self._session.send(chat, topic, text)
+        except asyncio.CancelledError:
+            # The service may have accepted the request before cancellation.
+            # Core accepts exact-attempt terminal feedback while in_progress.
+            if provenance is not None and sink is not None:
+                try:
+                    async with asyncio.timeout(1.0):
+                        acknowledged = await sink(
+                            DeferredHandoffFailed(
+                                attempt_provenance=provenance,
+                                outcome="permanent_failed",
+                                error="Telegram send acceptance is unknown after cancellation; inspect before replay",
+                            )
+                        )
+                    if acknowledged != "committed" and ctx is not None:
+                        ctx.logger.warning("Telegram cancelled-send checkpoint was not confirmed")
+                except Exception:
+                    if ctx is not None:
+                        ctx.logger.warning("Telegram cancelled-send checkpoint failed")
+            raise
         if (
             message.chat.id != chat
             or topic_id(message) != topic
