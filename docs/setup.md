@@ -20,7 +20,8 @@
    use `CHAT_ID/TOPIC_ID` such as `"-1001234567890/42"`. Copy
    [the example route](../examples/matrix-telegram.yaml) into the working
    directory. Replace the Telegram address in the allowlist and route, then
-   set the Matrix server, user and room values.
+   set the Matrix server, user and room values. Use an unencrypted Matrix room
+   for this example.
 4. Put the Matrix credentials under the bridge's private MEDRE home. Use
    a dedicated Matrix account with access to the room.
 
