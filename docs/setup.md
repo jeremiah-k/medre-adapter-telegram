@@ -43,6 +43,7 @@
    ```sh
    medre adapters check --config matrix-telegram.yaml
    medre config check --config matrix-telegram.yaml
+   medre routes plan --config matrix-telegram.yaml
    medre run --config matrix-telegram.yaml
    ```
 
