@@ -71,7 +71,6 @@ def update(
 
 
 async def test_poll_receipts_confirm_only_admitted_prefix_and_reset_idle_offset(bot):
-
     admitted = []
     blocked = asyncio.Event()
     batches = iter(
@@ -228,3 +227,140 @@ async def test_competing_poller_surfaces_actionable_health(bot, caplog):
         assert "example-secret" not in caplog.text
     finally:
         await adapter.stop()
+
+
+async def test_bot_api_over_http_preserves_poll_offset_and_topic(monkeypatch):
+    import json
+
+    from aiogram import Bot
+    from aiogram.client.session.aiohttp import AiohttpSession
+    from aiogram.client.telegram import TelegramAPIServer
+    from aiohttp import web
+
+    from medre.adapters.telegram import session
+
+    poll_requests = []
+    send_requests = []
+    admitted = []
+    acknowledgment = asyncio.Event()
+    close_poll = asyncio.Event()
+
+    async def endpoint(request):
+        method = request.match_info["method"].lower()
+        data = await request.post()
+        if method == "getme":
+            result = {
+                "id": 99,
+                "is_bot": True,
+                "first_name": "Fixture",
+                "can_join_groups": True,
+                "can_read_all_group_messages": True,
+                "supports_guest_queries": False,
+                "supports_inline_queries": False,
+                "needs_inline_query_location": False,
+                "can_connect_to_business": False,
+                "has_main_web_app": False,
+                "has_topics_enabled": False,
+                "allows_users_to_create_topics": False,
+                "has_topic_sidebar": False,
+                "can_manage_bots": False,
+                "supports_join_request_queries": False,
+            }
+        elif method == "getwebhookinfo":
+            result = {
+                "url": "",
+                "has_custom_certificate": False,
+                "pending_update_count": 2,
+            }
+        elif method == "getupdates":
+            poll_requests.append(dict(data))
+            offset = data.get("offset")
+            if offset is None:
+                result = [
+                    update(21).model_dump(
+                        mode="json", by_alias=True, exclude_none=True
+                    ),
+                    update(22).model_dump(
+                        mode="json", by_alias=True, exclude_none=True
+                    ),
+                ]
+            elif offset == "22":
+                result = [
+                    update(22).model_dump(
+                        mode="json", by_alias=True, exclude_none=True
+                    ),
+                ]
+            else:
+                acknowledgment.set()
+                await close_poll.wait()
+                result = []
+        elif method == "sendmessage":
+            send_requests.append(dict(data))
+            if len(send_requests) == 2:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error_code": 429,
+                        "description": "Flood control",
+                        "parameters": {"retry_after": 2},
+                    },
+                    status=429,
+                )
+            result = update(77).message.model_dump(
+                mode="json", by_alias=True, exclude_none=True
+            )
+        else:
+            raise web.HTTPNotFound()
+        return web.json_response({"ok": True, "result": result})
+
+    async def admit(event, provenance, *, attachment=None):
+        msg_id = event.source_native_ref.native_message_id
+        admitted.append(msg_id)
+        if admitted == ["21", "22"]:
+            raise RuntimeError("Durable admission temporarily unavailable")
+        return AdmissionResult(event.event_id, True, provenance, "pending")
+
+    server = web.Application()
+    server.router.add_post("/bot{token}/{method}", endpoint)
+    runner = web.AppRunner(server, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        api = TelegramAPIServer.from_base(f"http://127.0.0.1:{port}")
+
+        def loopback_bot(token):
+            return Bot(token, session=AiohttpSession(api=api))
+
+        monkeypatch.setattr(session, "Bot", loopback_bot)
+        token = "99:loopback-fixture"
+        adapter = TelegramAdapter(TelegramConfig("telegram_bridge", (ADDRESS,), token))
+        await adapter.start(context(admit_inbound=admit))
+        try:
+            async with asyncio.timeout(6):
+                await acknowledgment.wait()
+            assert admitted == ["21", "22", "22"]
+            assert [poll.get("offset") for poll in poll_requests] == [None, "22", "23"]
+            assert all(
+                json.loads(poll["allowed_updates"]) == ["message"]
+                for poll in poll_requests
+            )
+
+            result = RenderingResult(
+                "source", "telegram_bridge", ADDRESS, {"text": "Fixture"}
+            )
+            handoff = await adapter.deliver(result)
+            assert handoff.native_message_id == "77"
+            assert send_requests[0]["chat_id"] == str(CHAT)
+            assert send_requests[0]["message_thread_id"] == str(TOPIC)
+            assert json.loads(send_requests[0]["link_preview_options"]) == {
+                "is_disabled": True
+            }
+            with pytest.raises(AdapterSendError) as limited:
+                await adapter.deliver(result)
+            assert limited.value.retry_after_seconds == 2
+        finally:
+            close_poll.set()
+            await adapter.stop()
+    finally:
+        await runner.cleanup()
