@@ -156,14 +156,15 @@ class TelegramSession:
 
     async def send(self, chat: int, topic: int | None, text: str) -> Message:
         try:
-            return await self.bot.send_message(
-                chat,
-                text,
-                message_thread_id=topic,
-                parse_mode=None,
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
-                request_timeout=SEND_TIMEOUT,
-            )
+            async with asyncio.timeout(SEND_TIMEOUT):
+                return await self.bot.send_message(
+                    chat,
+                    text,
+                    message_thread_id=topic,
+                    parse_mode=None,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    request_timeout=SEND_TIMEOUT,
+                )
         except TelegramRetryAfter as exc:
             raise AdapterSendError(
                 "Telegram requested a retry delay", retry_after_seconds=exc.retry_after

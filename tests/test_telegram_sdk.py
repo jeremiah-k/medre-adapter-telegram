@@ -364,3 +364,32 @@ async def test_bot_api_over_http_preserves_poll_offset_and_topic(monkeypatch):
             await adapter.stop()
     finally:
         await runner.cleanup()
+
+
+async def test_send_deadline_covers_the_full_sdk_call(bot, monkeypatch):
+    from medre.adapters.telegram import session
+
+    monkeypatch.setattr(session, "SEND_TIMEOUT", 0.01)
+
+    async def poll(*, timeout, **kwargs):
+        if timeout == 1:
+            return []
+        await asyncio.Event().wait()
+
+    bot.get_updates.side_effect = poll
+
+    async def blocked_send(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    bot.send_message.side_effect = blocked_send
+    adapter = TelegramAdapter(TelegramConfig("telegram_bridge", (ADDRESS,), "fixture"))
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        result = RenderingResult(
+            "source", "telegram_bridge", ADDRESS, {"text": "Fixture"}
+        )
+        with pytest.raises(AdapterPermanentError, match="acceptance is unknown"):
+            await adapter.deliver(result)
+        bot.send_message.assert_awaited_once()
+    finally:
+        await adapter.stop()
