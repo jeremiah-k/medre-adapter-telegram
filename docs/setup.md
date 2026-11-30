@@ -71,6 +71,7 @@ is stopped.
 python - <<'PYTHON'
 import asyncio
 import os
+import sys
 
 from aiogram import Bot
 
@@ -78,16 +79,20 @@ from aiogram import Bot
 async def main():
     async with Bot(os.environ["MEDRE_ADAPTER__TELEGRAM_BRIDGE__BOT_TOKEN"]) as bot:
         updates = await bot.get_updates(
-            timeout=10, request_timeout=15, allowed_updates=["message"]
+            timeout=10, request_timeout=15, allowed_updates=["message"], limit=100
         )
+        found = False
         for update in updates:
             message = update.message
             if message is None or message.text != "medre address":
                 continue
+            found = True
             if message.is_topic_message and message.message_thread_id is not None:
                 print(f"{message.chat.id}/{message.message_thread_id}")
             else:
                 print(message.chat.id)
+        if not found and len(updates) == 100:
+            print("The first 100 pending updates contain no marker; see recovery below.", file=sys.stderr)
 
 
 try:
@@ -98,3 +103,10 @@ PYTHON
 ```
 
 The command prints matching addresses and leaves the updates unconfirmed.
+A full batch without a marker can mean older updates precede it. Repeating the
+command without an offset does not advance that batch. Prefer letting the
+original poller process its backlog, then stop it and send a fresh marker.
+Alternatively, use a disposable bot with no pending updates. Advancing
+`getUpdates` with a higher offset acknowledges older updates, and dropping
+pending updates discards them; neither is part of this non-consuming helper.
+Do not discard updates belonging to another deployment.
