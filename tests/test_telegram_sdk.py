@@ -405,7 +405,8 @@ async def test_cancelled_native_send_checkpoints_uncertainty(bot):
         await asyncio.Event().wait()
 
     bot.get_updates.side_effect = poll
-    ctx = context(report_delivery_feedback=AsyncMock(return_value="committed"))
+    sink = AsyncMock(return_value="committed")
+    ctx = context(admit_inbound=AsyncMock(), report_delivery_feedback=sink)
     adapter = TelegramAdapter(TelegramConfig("telegram_bridge", (ADDRESS,), "secret"))
     await adapter.start(ctx)
     entered = asyncio.Event()
@@ -419,7 +420,10 @@ async def test_cancelled_native_send_checkpoints_uncertainty(bot):
         "source", "plan", "telegram_bridge", ADDRESS, "outbox", 1, "live"
     )
     result = RenderingResult(
-        "source", "telegram_bridge", ADDRESS, {"text": "hello"},
+        "source",
+        "telegram_bridge",
+        ADDRESS,
+        {"text": "hello"},
         attempt_provenance=provenance,
     )
     sending = asyncio.create_task(adapter.deliver(result))
@@ -428,8 +432,8 @@ async def test_cancelled_native_send_checkpoints_uncertainty(bot):
         sending.cancel()
         with pytest.raises(asyncio.CancelledError):
             await sending
-        ctx.report_delivery_feedback.assert_awaited_once()
-        feedback = ctx.report_delivery_feedback.await_args.args[0]
+        sink.assert_awaited_once()
+        feedback = sink.await_args.args[0]
         assert isinstance(feedback, DeferredHandoffFailed)
         assert feedback.attempt_provenance == provenance
         assert feedback.outcome == "permanent_failed"

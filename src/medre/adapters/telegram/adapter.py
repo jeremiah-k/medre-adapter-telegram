@@ -15,6 +15,7 @@ from medre.core.contracts import (
     AdapterSendError,
     DuplicateEventError,
 )
+from medre.core.contracts.delivery import DeferredHandoffFailed
 
 from .config import TelegramConfig, parse_address
 from .events import message_event
@@ -162,7 +163,9 @@ class TelegramAdapter(AdapterContract):
                             )
                         )
                     if acknowledged != "committed" and ctx is not None:
-                        ctx.logger.warning("Telegram cancelled-send checkpoint was not confirmed")
+                        ctx.logger.warning(
+                            "Telegram cancelled-send checkpoint was not confirmed"
+                        )
                 except Exception:
                     if ctx is not None:
                         ctx.logger.warning("Telegram cancelled-send checkpoint failed")
