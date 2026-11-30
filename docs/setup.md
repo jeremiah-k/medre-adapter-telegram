@@ -4,29 +4,42 @@
    open the chat and send the bot a message. For groups, add the bot and
    configure its [privacy mode](https://core.telegram.org/bots/features#privacy-mode)
    so it can see ordinary messages.
-2. [Find the numeric chat ID](#find-a-chat-or-topic-id). Keep the leading minus sign on group and
-   supergroup IDs. For an existing forum topic, use `CHAT_ID/TOPIC_ID` such
-   as `"-1001234567890/42"`. Each listed address is exact. List each forum
-   topic you want MEDRE to use.
-3. Install the adapters in the MEDRE environment. Copy
-   [the example route](../examples/matrix-telegram.yaml) to a private working
-   directory. Replace the Telegram address in both places, and the Matrix
-   server, user and room values. Invite the Matrix account to the test room.
+2. Create a private working directory. Set `ADAPTER_WHEEL` to the absolute
+   path of the selected adapter wheel. To build it from a source checkout,
+   run `python -m pip wheel --no-deps --wheel-dir dist .` in that checkout.
 
    ```sh
-   python -m pip install medre-adapter-telegram medre-adapter-matrix
+   python3.12 -m venv .venv
+   . .venv/bin/activate
+   python -m pip install "medre==0.3.0" "medre-adapter-matrix==0.3.0" "$ADAPTER_WHEEL"
    ```
 
-4. Set `MEDRE_ADAPTER__TELEGRAM_BRIDGE__BOT_TOKEN` and
-   `MEDRE_ADAPTER__MATRIX_BRIDGE__ACCESS_TOKEN` in the process environment.
-   Set `MEDRE_ADAPTER__MATRIX_BRIDGE__DEVICE_ID` to the Matrix device ID that
-   came from the same login as the access token. The middle part of each
-   variable matches the adapter name in the example. Keep credentials in a
-   private environment or service credential file.
-5. From that directory, check and start the route.
+3. Set `MEDRE_ADAPTER__TELEGRAM_BRIDGE__BOT_TOKEN` to the token from BotFather
+   in the process environment, then [find the chat or topic ID](#find-a-chat-or-topic-id).
+   Keep the leading minus sign on groups and supergroups. For a forum topic,
+   use `CHAT_ID/TOPIC_ID` such as `"-1001234567890/42"`. Copy
+   [the example route](../examples/matrix-telegram.yaml) into the working
+   directory. Replace the Telegram address in the allowlist and route, then
+   set the Matrix server, user and room values.
+4. Put the Matrix credentials under the bridge's private MEDRE home. Use
+   a dedicated Matrix account with access to the room.
 
    ```sh
+   umask 077
    export MEDRE_HOME="$PWD/medre-state"
+   export XDG_CONFIG_HOME="$PWD/medre-config"
+   medre adapter matrix auth login
+   ```
+
+   Enter the Matrix account and password when prompted. If the homeserver
+   needs an explicit HTTPS URL, use `--homeserver URL --user MXID --password-stdin`
+   and supply the password from a private file or secret manager. The
+   command stores the access token and device ID together in the private
+   config directory for the runtime to load.
+
+5. Check and start the route from the working directory.
+
+   ```sh
    medre adapters check --config matrix-telegram.yaml
    medre config check --config matrix-telegram.yaml
    medre run --config matrix-telegram.yaml
