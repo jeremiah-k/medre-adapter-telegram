@@ -1,0 +1,30 @@
+runtime:
+  name: matrix-telegram
+
+storage:
+  backend: sqlite
+
+adapters:
+  matrix:
+    matrix_bridge:
+      homeserver: "https://matrix.example.org"
+      user_id: "@medre:example.org"
+      room_allowlist:
+        - "!room:example.org"
+      encryption_mode: plaintext
+  telegram:
+    telegram_bridge:
+      chat_allowlist:
+        - "-1001234567890"
+
+routes:
+  matrix_telegram:
+    source_adapters:
+      - matrix_bridge
+    dest_adapters:
+      - telegram_bridge
+    source_room: "!room:example.org"
+    dest_channel: "-1001234567890"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
