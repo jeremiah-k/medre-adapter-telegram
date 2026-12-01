@@ -27,7 +27,7 @@ def adapter_spec() -> AdapterSpec:
         runtime_config=None,
         adapter=SymbolRef(f"{package}.adapter", "TelegramAdapter"),
         fake_adapter=SymbolRef(f"{package}.fake", "FakeTelegramAdapter"),
-        renderer_factory=None,
+        renderer_factory=SymbolRef(f"{package}.renderer", "build_telegram_renderer"),
         dependency_probe=None,
         distribution="aiogram",
         import_names=("aiogram",),

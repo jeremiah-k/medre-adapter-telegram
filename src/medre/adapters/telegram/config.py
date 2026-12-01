@@ -7,6 +7,10 @@ from dataclasses import dataclass, field
 from typing import Any, Self, cast
 
 from medre.config.model import GenericAdapterRuntimeConfig
+from medre.core.rendering.attribution import (
+    TRUNCATABLE_RELAY_LABELS,
+    validate_relay_prefix,
+)
 
 SAMPLE_CHANNEL = "-1001234567890"
 
@@ -27,9 +31,22 @@ def parse_address(value: object) -> tuple[int, int | None]:
 
 @dataclass(frozen=True, slots=True)
 class TelegramConfig:
+    """Configuration for one Telegram bot serving an explicit chat allowlist.
+
+    ``origin_label`` is the platform-neutral source label other transports
+    render for messages originating here. ``relay_prefix`` controls the
+    outbound attribution prefix: unset (``None``, the default) selects the
+    renderer-composed cross-transport attribution
+    (``[{origin_code}] {sender}/{origin_label}: ``), an explicit empty
+    string disables attribution, and any other string is a strict custom
+    template prepended to outbound text.
+    """
+
     adapter_id: str
     chat_allowlist: tuple[str, ...]
     bot_token: str = field(default="", repr=False)
+    origin_label: str = ""
+    relay_prefix: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
@@ -53,4 +70,20 @@ class TelegramConfig:
             parse_address(address)
         if len(set(addresses)) != len(addresses):
             raise ValueError("chat_allowlist contains duplicate addresses")
+        if isinstance(self.origin_label, bool) or not isinstance(
+            self.origin_label, str
+        ):
+            raise ValueError(
+                f"origin_label must be a string, got {type(self.origin_label).__name__}"
+            )
+        if isinstance(self.relay_prefix, bool) or (
+            self.relay_prefix is not None and not isinstance(self.relay_prefix, str)
+        ):
+            raise ValueError("relay_prefix must be a string or unset")
+        try:
+            validate_relay_prefix(
+                self.relay_prefix, truncatable=TRUNCATABLE_RELAY_LABELS
+            )
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
         return self
