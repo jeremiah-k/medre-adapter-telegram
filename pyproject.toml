@@ -5,7 +5,7 @@ description = "Telegram presentation adapter for MEDRE"
 readme = "README.md"
 requires-python = ">=3.11,<3.16"
 license = "MIT"
-dependencies = ["medre>=0.3", "aiogram==3.34.0"]
+dependencies = ["medre>=0.3.1", "aiogram==3.34.0"]
 
 [project.urls]
 Repository = "https://github.com/jeremiah-k/medre-adapter-telegram"
