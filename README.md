@@ -13,6 +13,10 @@ existing forum topics, up to 4,096 characters per outbound message. Outbound lin
 previews are disabled. Replies, reactions, edits, deletes, attachments, typing
 notifications, and webhook receive mode are outside this release.
 
+A message whose text budget cannot accommodate any body text with its relay
+prefix is refused. Custom templates support numeric truncation of `sender`,
+`sender_short`, and `origin_label` in Unicode code points.
+
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for package tests and release validation.
