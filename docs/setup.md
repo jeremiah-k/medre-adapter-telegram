@@ -1,17 +1,20 @@
 # Set up a Telegram route
 
+This guide connects one Telegram conversation to a Matrix room in both
+directions. Use a test room and a bot dedicated to the bridge while you
+confirm the routes and permissions.
+
 1. Create a bot with [BotFather](https://t.me/BotFather). For a private chat,
    open the chat and send the bot a message. For groups, add the bot and
    configure its [privacy mode](https://core.telegram.org/bots/features#privacy-mode)
    so it can see ordinary messages.
-2. Create a private working directory. Set `ADAPTER_WHEEL` to the absolute
-   path of the selected adapter wheel. To build it from a source checkout,
-   run `python -m pip wheel --no-deps --wheel-dir dist .` in that checkout.
+2. Create a private working directory and a Python 3.12 environment for the
+   Matrix example, then install MEDRE and both adapters from PyPI:
 
    ```sh
    python3.12 -m venv .venv
    . .venv/bin/activate
-   python -m pip install "medre==0.3.0" "medre-adapter-matrix==0.3.0" "$ADAPTER_WHEEL"
+   python -m pip install medre medre-adapter-matrix medre-adapter-telegram
    ```
 
 3. Set `MEDRE_ADAPTER__TELEGRAM_BRIDGE__BOT_TOKEN` to the token from BotFather
