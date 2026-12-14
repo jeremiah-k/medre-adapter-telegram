@@ -112,6 +112,7 @@ async def test_poll_receipts_confirm_only_admitted_prefix_and_reset_idle_offset(
     try:
         assert bot.get_updates.await_count == 1
         assert (await adapter.health_check()).health == "healthy"
+        assert adapter.startup_info()["bot_id"] == "99"
         async with asyncio.timeout(4):
             await blocked.wait()
         assert admitted == ["8", "8", "9"]

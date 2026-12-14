@@ -57,6 +57,11 @@ class TelegramSession:
         self.healthy = False
         self.failed = False
 
+    @property
+    def bot_id(self) -> int | None:
+        """The public identity observed during startup, never from the token."""
+        return self._self_id
+
     async def start(self, on_message: Callable[[Message], Awaitable[None]]) -> None:
         async with asyncio.timeout(START_TIMEOUT):
             me = await self.bot.get_me(request_timeout=START_TIMEOUT)

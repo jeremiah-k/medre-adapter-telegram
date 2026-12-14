@@ -112,6 +112,16 @@ class TelegramAdapter(AdapterContract):
         finally:
             self.ctx = None
 
+    def startup_info(self) -> dict[str, object]:
+        """Report held bot identity and configured scope without SDK calls."""
+        facts: dict[str, object] = {
+            "allowed_chats_and_topics": len(self._config.chat_allowlist)
+        }
+        session = self._session
+        if self._accepting and session is not None and session.bot_id is not None:
+            facts = {"bot_id": str(session.bot_id), **facts}
+        return facts
+
     async def health_check(self) -> AdapterInfo:
         if not self._accepting or self._session is None:
             health = "unknown"
