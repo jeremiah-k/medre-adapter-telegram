@@ -1,3 +1,5 @@
+import os
+import pty
 import subprocess
 import sys
 
@@ -82,29 +84,43 @@ def test_token_is_absent_from_config_repr():
     )
 
 
-def test_native_setup_prints_guidance_without_creating_config(tmp_path):
+def test_native_setup_refuses_without_creating_config(tmp_path):
+    """A terminal stdin reaches the provider-prompt check, not the tty guard.
+
+    With a pty on stdin, the journey-less spec is refused by core's
+    no-provider-prompts check (exit 2) instead of the interactive-terminal
+    guard, and any accidental prompt would hang until the timeout instead
+    of exiting on EOF.
+    """
     output = tmp_path / "bridge.yaml"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "medre",
-            "config",
-            "native",
-            "--transport",
-            "telegram",
-            "--adapter-id",
-            "telegram_bridge",
-            "--output",
-            str(output),
-        ],
-        check=True,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-        timeout=15,
-        text=True,
-    )
-    assert "Telegram bot and chat address" in result.stdout
-    assert "medre run --config matrix-telegram.yaml" in result.stdout
-    assert "Classification: informational_only" in result.stdout
+    master, slave = pty.openpty()
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "medre",
+                "config",
+                "native",
+                "--transport",
+                "telegram",
+                "--adapter-id",
+                "telegram_bridge",
+                "--output",
+                str(output),
+            ],
+            capture_output=True,
+            stdin=slave,
+            timeout=15,
+            text=True,
+        )
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert result.returncode == 2
+    assert "Provider setup journey" not in result.stdout
+    assert "has no provider-declared native setup prompts" in result.stderr
+    combined = result.stdout + result.stderr
+    assert "matrix-telegram" not in combined
+    assert "matrix" not in combined.lower()
     assert not output.exists()
