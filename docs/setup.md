@@ -41,6 +41,12 @@ The token stays out of configuration files.
 
 ## Find the chat or topic address
 
+This step requires an adapter build that includes the address command.
+Check `medre adapter telegram address --help` before continuing. If your
+installed release does not include it, use a verified source revision
+containing the command with MEDRE's source-catalog installation workflow,
+or wait for the corresponding adapter release.
+
 Send the text `medre address` in the chat or topic you want to bridge,
 then run the adapter's address command before starting MEDRE:
 
@@ -54,8 +60,11 @@ such as `-1001234567890` or `-1001234567890/42`. Keep the leading minus
 sign on groups and supergroups.
 
 The command performs one bounded, non-consuming Bot API request: no
-offset is sent, so Telegram keeps every update pending for the runtime
-poller. Use it with the same bot and only while its poller is stopped. A
+offset or `allowed_updates` parameter is sent, so Telegram keeps every
+update pending for the runtime poller and retains its existing update
+subscription. The subscription must include messages. Private-chat topic
+addresses are not supported by this adapter; use an ordinary private chat
+or a forum topic in a supergroup. Use it with the same bot and only while its poller is stopped. A
 full batch without a marker can mean older updates precede it, and
 repeating the command does not advance that batch. Prefer letting the
 original poller process its backlog, then stop it and send a fresh
