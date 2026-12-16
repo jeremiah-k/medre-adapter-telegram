@@ -17,7 +17,7 @@ from medre.config.errors import (
 )
 from medre.config.paths import resolve
 
-from .config import CONFLICT, SAMPLE_CHANNEL, TelegramConfig
+from .config import CONFLICT, SAMPLE_CHANNEL, TelegramConfig, parse_address
 
 MARKER = "medre address"
 POLL_SECONDS = 10
@@ -33,11 +33,16 @@ MISSING_SDK = (
 )
 EMPTY_HINT = (
     "No marker message was found; send medre address in the chat or topic, "
-    "then run the command again."
+    "then run the command again. The bot's existing update subscription must "
+    "include messages."
 )
 BATCH_NOTE = (
     "The request returned a full batch of pending updates; Telegram delivers "
     "them oldest-first, so markers newer than this batch sit beyond it."
+)
+UNSUPPORTED_HINT = (
+    "Ignored marker messages with unsupported chat/topic addresses; use a "
+    "private chat without topics, a group, or a supported supergroup topic."
 )
 BACKLOG_HINT = (
     "Let the original poller process its backlog, then stop it and send a "
@@ -55,6 +60,7 @@ class AddressReport:
 
     addresses: tuple[str, ...]
     updates_seen: int
+    unsupported_markers: int = 0
 
 
 def parser() -> argparse.ArgumentParser:
@@ -150,23 +156,32 @@ async def execute(
             updates = await bot.get_updates(
                 timeout=POLL_SECONDS,
                 request_timeout=REQUEST_TIMEOUT,
-                allowed_updates=["message"],
                 limit=LIMIT,
             )
     except Exception as exc:
         raise _lookup_failure(exc) from None
     addresses: list[str] = []
+    unsupported_markers = 0
     for update in updates:
         message = getattr(update, "message", None)
         if message is None or message.text != MARKER:
             continue
         topic = message.message_thread_id if message.is_topic_message else None
+        # A topic marker without a thread ID must not become a broader chat address.
+        if message.is_topic_message and topic is None:
+            unsupported_markers += 1
+            continue
         address = (
             str(message.chat.id) if topic is None else f"{message.chat.id}/{topic}"
         )
+        try:
+            parse_address(address)
+        except ValueError:
+            unsupported_markers += 1
+            continue
         if address not in addresses:
             addresses.append(address)
-    return AddressReport(tuple(addresses), len(updates))
+    return AddressReport(tuple(addresses), len(updates), unsupported_markers)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -195,8 +210,11 @@ def run(options: argparse.Namespace) -> int:
         )
         return 1
     hints: list[str] = []
+    if report.unsupported_markers:
+        hints.append(UNSUPPORTED_HINT)
     if not report.addresses:
-        hints.append(EMPTY_HINT)
+        if not report.unsupported_markers:
+            hints.append(EMPTY_HINT)
         if report.updates_seen >= LIMIT:
             hints.append(BACKLOG_HINT)
     elif report.updates_seen >= LIMIT:

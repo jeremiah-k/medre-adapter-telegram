@@ -69,11 +69,11 @@ async def test_execute_reads_the_pinned_sdk_shapes():
         {
             "timeout": cli.POLL_SECONDS,
             "request_timeout": cli.REQUEST_TIMEOUT,
-            "allowed_updates": ["message"],
             "limit": cli.LIMIT,
         }
     ]
     assert "offset" not in bot.calls[0]
+    assert "allowed_updates" not in bot.calls[0]
 
 
 async def test_execute_maps_sdk_failures_to_operator_text():

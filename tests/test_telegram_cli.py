@@ -65,11 +65,11 @@ async def test_execute_matches_chat_and_topic_markers_without_consuming():
         {
             "timeout": cli.POLL_SECONDS,
             "request_timeout": cli.REQUEST_TIMEOUT,
-            "allowed_updates": ["message"],
             "limit": cli.LIMIT,
         }
     ]
     assert "offset" not in bot.calls[0]
+    assert "allowed_updates" not in bot.calls[0]
     assert bot.closed
 
 
@@ -293,3 +293,54 @@ def _async_report(addresses, updates_seen):
         return _report(addresses, updates_seen)
 
     return execute
+
+
+@pytest.mark.parametrize("chat,topic", [(12345, 42), (-10012345, 0), (-10012345, None)])
+async def test_unsupported_topic_is_not_widened_or_reported(chat, topic):
+    bot = FakeBot([update(message("medre address", chat, topic, True))])
+    report = await cli.execute(config(), bot_factory=lambda _token: bot)
+    assert report.addresses == ()
+    assert report.unsupported_markers == 1
+    assert report.updates_seen == 1
+
+
+async def test_valid_markers_survive_an_unsupported_private_topic():
+    bot = FakeBot(
+        [
+            update(message("medre address", 12345, 42, True)),
+            update(message("medre address", 12345)),
+        ]
+    )
+    report = await cli.execute(config(), bot_factory=lambda _token: bot)
+    assert report.addresses == ("12345",)
+    assert report.unsupported_markers == 1
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_unsupported_marker_diagnostic_preserves_output_contract(
+    monkeypatch, capsys, json_output
+):
+    async def execute(_config):
+        return cli.AddressReport((), cli.LIMIT, unsupported_markers=1)
+
+    monkeypatch.setattr(cli, "selected_config", lambda _options: config())
+    monkeypatch.setattr(cli, "execute", execute)
+    args = ["address", "--json"] if json_output else ["address"]
+    assert cli.run(cli.parser().parse_args(args)) == 1
+    captured = capsys.readouterr()
+    assert cli.UNSUPPORTED_HINT in captured.err
+    assert cli.BACKLOG_HINT in captured.err
+    assert cli.EMPTY_HINT not in captured.err
+    if json_output:
+        assert json.loads(captured.out) == {"addresses": [], "updates_seen": cli.LIMIT}
+    else:
+        assert captured.out == ""
+
+
+def test_json_full_batch_without_marker_keeps_backlog_hint(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "selected_config", lambda _options: config())
+    monkeypatch.setattr(cli, "execute", _async_report((), cli.LIMIT))
+    assert cli.run(cli.parser().parse_args(["address", "--json"])) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"addresses": [], "updates_seen": cli.LIMIT}
+    assert cli.BACKLOG_HINT in captured.err
