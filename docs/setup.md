@@ -1,115 +1,156 @@
 # Set up a Telegram route
 
-This guide connects one Telegram conversation to a Matrix room in both
-directions. Use a test room and a bot dedicated to the bridge while you
-confirm the routes and permissions.
+This guide connects one Telegram chat or forum topic to a second adapter
+in MEDRE. The second adapter can be any installed transport; the Matrix
+example near the end is only one pairing. Use a test chat and a bot
+dedicated to the bridge while you confirm the routes and permissions.
 
-1. Create a bot with [BotFather](https://t.me/BotFather). For a private chat,
-   open the chat and send the bot a message. For groups, add the bot and
-   configure its [privacy mode](https://core.telegram.org/bots/features#privacy-mode)
-   so it can see ordinary messages.
-2. Create a private working directory and a Python 3.12 environment for the
-   Matrix example, then install MEDRE and both adapters from PyPI:
+## Create the bot
 
-   ```sh
-   python3.12 -m venv .venv
-   . .venv/bin/activate
-   python -m pip install medre medre-adapter-matrix medre-adapter-telegram
-   ```
+Create a bot with [BotFather](https://t.me/BotFather) and keep its token
+private. For a private chat, open the chat and send the bot a message.
+For groups, add the bot and configure its
+[privacy mode](https://core.telegram.org/bots/features#privacy-mode) so
+it can see ordinary messages. A forum topic is a thread in a supergroup
+with topics enabled; add the bot to that supergroup.
 
-3. Set `MEDRE_ADAPTER__TELEGRAM_BRIDGE__BOT_TOKEN` to the token from BotFather
-   in the process environment, then [find the chat or topic ID](#find-a-chat-or-topic-id).
-   Keep the leading minus sign on groups and supergroups. For a forum topic,
-   use `CHAT_ID/TOPIC_ID` such as `"-1001234567890/42"`. Copy
-   [the example route](../examples/matrix-telegram.yaml) into the working
-   directory. Replace the Telegram address in the allowlist and route, then
-   set the Matrix server, user and room values. Use an unencrypted Matrix room
-   for this example.
-4. Put the Matrix credentials under the bridge's private MEDRE home. Use
-   a dedicated Matrix account with access to the room.
+## Install MEDRE and the adapter
 
-   ```sh
-   umask 077
-   export MEDRE_HOME="$PWD/medre-state"
-   export XDG_CONFIG_HOME="$PWD/medre-config"
-   medre adapter matrix auth login
-   ```
-
-   Enter the Matrix account and password when prompted. If the homeserver
-   needs an explicit HTTPS URL, use `--homeserver URL --user MXID --password-stdin`
-   and supply the password from a private file or secret manager. The
-   command stores the access token and device ID together in the private
-   config directory for the runtime to load.
-
-5. Check and start the route from the working directory.
-
-   ```sh
-   medre adapters check --config matrix-telegram.yaml
-   medre config check --config matrix-telegram.yaml
-   medre routes plan --config matrix-telegram.yaml
-   medre run --config matrix-telegram.yaml
-   ```
-
-Use one poller per bot token. Remove any existing webhook through its original
-deployment before switching it to MEDRE. If polling reports a conflict,
-check for another running process or webhook and restart after resolving it.
-If Telegram migrates a group to a supergroup, update the allowlist and route
-with the replacement chat ID before sending again.
-
-Send a text message in each direction using human accounts. Send a message
-in an unlisted chat or topic the bot can read and confirm it stays there.
-Telegram retains pending updates for up to 24 hours. MEDRE can receive those
-updates after restart and deduplicates them by native identity. If MEDRE
-reports unknown send acceptance, check the destination before replaying the
-message.
-
-## Find a chat or topic ID
-
-With aiogram installed and the bot token in the environment, send the text
-`medre address` in the chat or topic you want to bridge. Run this command
-before starting MEDRE. Use it with the same bot and only while its poller
-is stopped.
+With [uv](https://docs.astral.sh/uv/getting-started/installation/),
+install MEDRE as a tool and add the adapter to the same environment:
 
 ```sh
-python - <<'PYTHON'
-import asyncio
-import os
-import sys
-
-from aiogram import Bot
-
-
-async def main():
-    async with Bot(os.environ["MEDRE_ADAPTER__TELEGRAM_BRIDGE__BOT_TOKEN"]) as bot:
-        updates = await bot.get_updates(
-            timeout=10, request_timeout=15, allowed_updates=["message"], limit=100
-        )
-        found = False
-        for update in updates:
-            message = update.message
-            if message is None or message.text != "medre address":
-                continue
-            found = True
-            if message.is_topic_message and message.message_thread_id is not None:
-                print(f"{message.chat.id}/{message.message_thread_id}")
-            else:
-                print(message.chat.id)
-        if not found and len(updates) == 100:
-            print("The first 100 pending updates contain no marker; see recovery below.", file=sys.stderr)
-
-
-try:
-    asyncio.run(main())
-except Exception:
-    raise SystemExit("Could not read updates. Check the bot token, webhook and poller.") from None
-PYTHON
+uv tool install medre
+medre adapters install telegram
 ```
 
-The command prints matching addresses and leaves the updates unconfirmed.
-A full batch without a marker can mean older updates precede it. Repeating the
-command without an offset does not advance that batch. Prefer letting the
-original poller process its backlog, then stop it and send a fresh marker.
-Alternatively, use a disposable bot with no pending updates. Advancing
-`getUpdates` with a higher offset acknowledges older updates, and dropping
-pending updates discards them; neither is part of this non-consuming helper.
+The adapter supports Python 3.11 through 3.15. A virtualenv with
+`python -m pip install medre medre-adapter-telegram` works as well.
+
+## Provide the bot token
+
+Set the token in the environment of every `medre` command. The variable
+is scoped to the adapter instance, and `telegram_bridge` is the instance
+ID used throughout this guide:
+
+```sh
+export MEDRE_ADAPTER__TELEGRAM_BRIDGE__BOT_TOKEN="TOKEN-FROM-BOTFATHER"
+```
+
+The token stays out of configuration files.
+
+## Find the chat or topic address
+
+This step requires an adapter build that includes the address command.
+Check `medre adapter telegram address --help` before continuing. If your
+installed release does not include it, use a verified source revision
+containing the command with MEDRE's source-catalog installation workflow,
+or wait for the corresponding adapter release.
+
+Send the text `medre address` in the chat or topic you want to bridge,
+then run the adapter's address command before starting MEDRE:
+
+```sh
+medre adapter telegram address
+```
+
+The command resolves the bot token the way the runtime does and prints
+each chat as a `CHAT_ID` and each forum topic as `CHAT_ID/TOPIC_ID`,
+such as `-1001234567890` or `-1001234567890/42`. Keep the leading minus
+sign on groups and supergroups.
+
+The command performs one bounded, non-consuming Bot API request: no
+offset or `allowed_updates` parameter is sent, so Telegram keeps every
+update pending for the runtime poller and retains its existing update
+subscription. The subscription must include messages. Private-chat topic
+addresses are not supported by this adapter; use an ordinary private chat
+or a forum topic in a supergroup. Use it with the same bot and only while its poller is stopped. A
+full batch without a marker can mean older updates precede it, and
+repeating the command does not advance that batch. Prefer letting the
+original poller process its backlog, then stop it and send a fresh
+marker, or use a disposable bot with no pending updates. Advancing
+`getUpdates` with a higher offset acknowledges older updates, and
+dropping pending updates discards them; neither is part of this command.
 Do not discard updates belonging to another deployment.
+
+## Author the connection
+
+Create a private working directory and a `connections.yaml` naming the
+chats and topics the adapter may read and write:
+
+```yaml
+adapters:
+  telegram:
+    telegram_bridge:
+      chat_allowlist:
+        - "-1001234567890"
+        # Forum topics use CHAT_ID/TOPIC_ID:
+        # - "-1001234567890/42"
+routes: {}
+```
+
+Validate it from the working directory:
+
+```sh
+medre config check --config connections.yaml
+medre adapters check --config connections.yaml
+```
+
+## Pair with a second adapter
+
+Install the second adapter into the same environment with
+`medre adapters install <transport>`. If the second adapter declares an
+offline native setup form, extend the draft into a new file with the
+provider's guided form and generate the route from that file:
+
+```sh
+medre config native --transport <transport> --adapter-id <adapter_id> \
+  --config connections.yaml --output connections-2.yaml
+medre config bridge --config connections-2.yaml --output bridge.yaml
+```
+
+Otherwise, add its connection settings to `connections.yaml` following
+that adapter's setup guide, then generate the route from the draft:
+
+```sh
+medre config bridge --config connections.yaml --output bridge.yaml
+```
+
+Select the source and destination adapter instances and map the
+conversation addresses when prompted. The command previews the plan
+offline and writes a validated `bridge.yaml` without overwriting an
+existing file. Check the plan and start the route:
+
+```sh
+medre routes plan --config bridge.yaml
+medre run --config bridge.yaml
+```
+
+Send a text message in each direction using human accounts to confirm
+the route. Also send a message in a chat or topic outside the allowlist
+that the bot can read, and confirm it stays there.
+
+## Pair with a Matrix room (optional)
+
+The [Matrix example](../examples/matrix-telegram.yaml) is a complete
+route file pairing the Telegram adapter with the Matrix adapter. Install
+both adapters, then follow the
+[Matrix adapter setup guide](https://github.com/jeremiah-k/medre-adapter-matrix/blob/main/docs/setup.md)
+for the Matrix account, credentials, and room. Use an unencrypted Matrix
+room for the example, and replace the Telegram address in the allowlist
+and route with the value from the address command.
+
+## Operating cautions
+
+Use one poller per bot token. Remove any existing webhook through its
+original deployment before switching the bot to MEDRE. If polling
+reports a conflict, check for another running process or webhook and
+restart after resolving it.
+
+If Telegram migrates a group to a supergroup, update the allowlist and
+route with the replacement chat ID before sending again.
+
+Telegram retains pending updates for up to 24 hours. MEDRE can receive
+those updates after restart and deduplicates them by native identity. If
+MEDRE reports unknown send acceptance, check the destination before
+replaying the message.
