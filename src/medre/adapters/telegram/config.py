@@ -14,6 +14,12 @@ from medre.core.rendering.attribution import (
 
 SAMPLE_CHANNEL = "-1001234567890"
 
+# One Bot API consumer per token: shared operator guidance for the runtime
+# poller and the SDK-free address command.
+CONFLICT = (
+    "Telegram polling requires one consumer per bot token and no configured webhook"
+)
+
 
 def parse_address(value: object) -> tuple[int, int | None]:
     """Read a chat ID or a chat/topic pair in canonical decimal form."""

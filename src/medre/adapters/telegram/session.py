@@ -20,6 +20,8 @@ from aiogram.types import LinkPreviewOptions, Message, Update
 from aiogram.utils.token import TokenValidationError
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
+from .config import CONFLICT
+
 POLL_SECONDS = 20
 START_POLL_SECONDS = 1
 REQUEST_TIMEOUT = POLL_SECONDS + 5
@@ -27,9 +29,6 @@ START_TIMEOUT = 15
 SEND_TIMEOUT = 8
 MAX_RETRY_DELAY = 60.0
 SUPPORTED_CHATS = {"private", "group", "supergroup"}
-CONFLICT = (
-    "Telegram polling requires one consumer per bot token and no configured webhook"
-)
 
 
 def topic_id(message: Message) -> int | None:

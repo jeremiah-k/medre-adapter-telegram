@@ -52,6 +52,8 @@ def adapter_spec() -> AdapterSpec:
             ),
         ),
         sample_config=SymbolRef(f"{package}.plugin", "sample_config"),
+        cli_register=SymbolRef(f"{package}.cli_contrib", "register_cli"),
+        cli_dispatch=SymbolRef(f"{package}.cli_contrib", "dispatch_cli"),
         support_secret_fields=("bot_token",),
         support_endpoint_fields=("chat_allowlist",),
     )
