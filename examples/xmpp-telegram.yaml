@@ -1,0 +1,30 @@
+runtime:
+  name: xmpp-telegram
+
+storage:
+  backend: sqlite
+
+adapters:
+  xmpp:
+    xmpp_bridge:
+      jid: "bridge@example.org/medre"
+      nickname: "medre"
+      rooms:
+        - "bridge@conference.example.org"
+      peers:
+        - "friend@example.org"
+      origin_label: XMPP
+  telegram:
+    telegram_bridge:
+      chat_allowlist:
+        - "-1001234567890"
+
+routes:
+  xmpp_telegram:
+    source_adapters: [xmpp_bridge]
+    dest_adapters: [telegram_bridge]
+    source_channel: "bridge@conference.example.org"
+    dest_channel: "-1001234567890"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

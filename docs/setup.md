@@ -2,7 +2,9 @@
 
 This guide connects one Telegram chat or forum topic to a second adapter
 in MEDRE. The second adapter can be any installed transport; the Matrix
-example near the end is only one pairing. Use a test chat and a bot
+example near the end is only one pairing, and complete configuration
+templates for many pairings are indexed in
+[`examples/README.md`](../examples/README.md). Use a test chat and a bot
 dedicated to the bridge while you confirm the routes and permissions.
 
 ## Create the bot

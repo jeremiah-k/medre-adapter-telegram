@@ -1,0 +1,26 @@
+runtime:
+  name: meshcore-telegram
+
+storage:
+  backend: sqlite
+
+adapters:
+  meshcore:
+    meshcore_radio:
+      connection_type: tcp
+      host: 192.168.1.100
+      origin_label: MeshCore
+  telegram:
+    telegram_bridge:
+      chat_allowlist:
+        - "-1001234567890"
+
+routes:
+  meshcore_telegram:
+    source_adapters: [meshcore_radio]
+    dest_adapters: [telegram_bridge]
+    source_channel: "0"
+    dest_channel: "-1001234567890"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

@@ -26,7 +26,9 @@ Create a bot with [BotFather](https://t.me/BotFather), then follow the
 [setup guide](docs/setup.md) to provide the token, look up chat and
 topic addresses with `medre adapter telegram address`, and pair the
 adapter with a second transport. The repository also ships an optional
-[two-way Matrix example](examples/matrix-telegram.yaml).
+[two-way Matrix example](examples/matrix-telegram.yaml), and the
+[example index](examples/README.md) lists every shipped pairing template
+for this adapter.
 
 ## Messages and attribution
 
