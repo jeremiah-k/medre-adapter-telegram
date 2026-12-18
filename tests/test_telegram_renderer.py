@@ -454,6 +454,38 @@ async def test_oversized_bound_body_leaves_the_composed_fallback_in_budget(rende
     assert result.metadata["reply_fallback_truncated"] is True
 
 
+async def test_bound_reply_fallback_fits_the_utf8_byte_budget(renderer):
+    relation = replace_event(reply_relation(), fallback_text="🌊" * 20)
+    event = replace_event(message(text="🌍" * 13), relations=(relation,))
+    result = await render(renderer, event, max_text_bytes=102, target_channel=CHANNEL)
+    composed = REPLY_FALLBACK_TEMPLATE.format(
+        quote=result.payload["reply_fallback_text"], text=result.payload["text"]
+    )
+    prefix_bytes = len("[MA] River: ".encode())
+    wrapper_bytes = len(REPLY_FALLBACK_TEMPLATE.format(quote="", text="").encode())
+    # The body keeps its bytes; the quote is cut to the byte remainder on a
+    # character boundary (whole 4-byte code points, never a partial one).
+    assert len(result.payload["text"].encode()) == prefix_bytes + 13 * 4
+    assert result.payload["reply_fallback_text"] == "🌊" * 5
+    assert len(composed.encode()) <= 102
+    assert len(composed.encode()) == wrapper_bytes + prefix_bytes + 13 * 4 + 5 * 4
+    assert result.metadata["reply_fallback_truncated"] is True
+
+
+async def test_oversized_bound_body_yields_bytes_to_the_fallback_wrapper(renderer):
+    event = replace_event(message(text="🌍" * 20), relations=(reply_relation(),))
+    result = await render(renderer, event, max_text_bytes=80, target_channel=CHANNEL)
+    composed = REPLY_FALLBACK_TEMPLATE.format(
+        quote=result.payload["reply_fallback_text"], text=result.payload["text"]
+    )
+    # The wrapper's 16 bytes are reserved before the body is truncated, so
+    # the composed degraded re-send the delivery gate checks fits the budget.
+    assert len(result.payload["text"].encode()) == len("[MA] River: ") + 13 * 4
+    assert result.payload["reply_fallback_text"] == ""
+    assert len(composed.encode()) <= 80
+    assert result.metadata["reply_fallback_truncated"] is True
+
+
 async def test_unrepresented_relations_still_report_their_fallback(renderer):
     thread_relation = EventRelation(
         relation_type="thread",

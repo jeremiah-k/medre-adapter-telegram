@@ -242,15 +242,23 @@ class TelegramRenderer:
         if reply_binding is not None:
             # The delivery gate composes the degraded re-send as
             # REPLY_FALLBACK_TEMPLATE.format(quote=..., text=...), so the
-            # empty wrapper is reserved from the budget before the body is
-            # truncated and the quote receives whatever budget remains.
-            wrapper_chars = len(REPLY_FALLBACK_TEMPLATE.format(quote="", text=""))
+            # empty wrapper is reserved from the character and UTF-8 byte
+            # budgets before the body is truncated and the quote receives
+            # whatever remains in both budgets, cut on character boundaries.
+            wrapper = REPLY_FALLBACK_TEMPLATE.format(quote="", text="")
+            wrapper_chars = len(wrapper)
+            wrapper_bytes = len(wrapper.encode("utf-8"))
             body_char_budget = max(0, max_text_chars - wrapper_chars)
+            body_byte_budget = (
+                None
+                if ctx.max_text_bytes is None
+                else max(0, ctx.max_text_bytes - wrapper_bytes)
+            )
         else:
-            wrapper_chars = 0
             body_char_budget = max_text_chars
+            body_byte_budget = ctx.max_text_bytes
         text, truncated_chars = truncate_text(text, max_text_chars=body_char_budget)
-        text, truncated_bytes, _, _ = truncate_text_bytes(text, ctx.max_text_bytes)
+        text, truncated_bytes, _, _ = truncate_text_bytes(text, body_byte_budget)
         was_truncated = truncated_chars or truncated_bytes
         if has_body and len(text) <= len(rendered_prefix):
             raise ValueError("Telegram text budget leaves no room for the message body")
@@ -265,12 +273,22 @@ class TelegramRenderer:
         }
         if reply_binding is not None:
             fallback_quote = " ".join(relation_target_display(reply_relation).split())
-            quote_budget = max(0, max_text_chars - len(text) - wrapper_chars)
+            quote_char_budget = max(0, max_text_chars - len(text) - wrapper_chars)
             fallback_quote, quote_truncated = truncate_text(
-                fallback_quote, max_text_chars=quote_budget
+                fallback_quote, max_text_chars=quote_char_budget
             )
+            if ctx.max_text_bytes is None:
+                quote_byte_truncated = False
+            else:
+                quote_byte_budget = max(
+                    0,
+                    ctx.max_text_bytes - len(text.encode("utf-8")) - wrapper_bytes,
+                )
+                fallback_quote, quote_byte_truncated, _, _ = truncate_text_bytes(
+                    fallback_quote, quote_byte_budget
+                )
             metadata["reply_fallback_truncated"] = bool(
-                was_truncated or quote_truncated
+                was_truncated or quote_truncated or quote_byte_truncated
             )
             content["reply_native_ref"] = reply_native_id
             content["reply_fallback_text"] = fallback_quote
