@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import NamedTuple
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -20,7 +21,7 @@ from aiogram.types import LinkPreviewOptions, Message, ReplyParameters, Update
 from aiogram.utils.token import TokenValidationError
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
-from .config import CONFLICT
+from .config import CONFLICT, REPLY_FALLBACK_TEMPLATE
 
 POLL_SECONDS = 20
 START_POLL_SECONDS = 1
@@ -29,6 +30,9 @@ START_TIMEOUT = 15
 SEND_TIMEOUT = 8
 MAX_RETRY_DELAY = 60.0
 SUPPORTED_CHATS = {"private", "group", "supergroup"}
+# The one definitive Telegram refusal for a reply target that no longer
+# exists; every other Bad Request is unrelated and stays terminal.
+REPLY_TARGET_MISSING = "message to be replied not found"
 
 
 def topic_id(message: Message) -> int | None:
@@ -45,6 +49,18 @@ def startup_reason(exc: Exception) -> str:
 
 class PollConflict(RuntimeError):
     """Polling would conflict with an active webhook."""
+
+
+class SendOutcome(NamedTuple):
+    """One accepted Telegram send plus whether the reply degraded inline.
+
+    ``reply_degraded`` marks the message that was planned as a native
+    reply but delivered as a standalone post after Telegram refused the
+    missing target; the handoff metadata carries that fact.
+    """
+
+    message: Message
+    reply_degraded: bool
 
 
 class TelegramSession:
@@ -164,7 +180,8 @@ class TelegramSession:
         topic: int | None,
         text: str,
         reply_message_id: int | None = None,
-    ) -> Message:
+        reply_fallback_text: str | None = None,
+    ) -> SendOutcome:
         """Send one plain-text message, optionally as a native reply.
 
         The reply target is pinned to the destination chat explicitly:
@@ -172,23 +189,47 @@ class TelegramSession:
         that chat-scoped message ID space, so ``ReplyParameters`` carries
         both the chat and the message ID while ``message_thread_id`` keeps
         the topic scope of the outgoing message itself.
+
+        Ordinary chats send with ``allow_sending_without_reply`` so a
+        deleted target still delivers the message as a standalone post.
+        The forum-topic API treats that flag as always false, so the one
+        definitive reply-target-missing refusal is re-sent once without
+        ``reply_parameters``, prefixing the carried budgeted
+        ``reply_fallback_text`` in the renderer's inline
+        ``[replying to: ...]`` shape so the delivered text keeps the
+        reply context; any other refusal stays terminal, and the
+        outcome marks the re-send as ``reply_degraded``.
         """
         reply_parameters = (
-            ReplyParameters(chat_id=chat, message_id=reply_message_id)
+            ReplyParameters(
+                chat_id=chat,
+                message_id=reply_message_id,
+                allow_sending_without_reply=True if topic is None else None,
+            )
             if reply_message_id is not None
             else None
         )
+        reply_degraded = False
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
-                return await self.bot.send_message(
-                    chat,
-                    text,
-                    message_thread_id=topic,
-                    parse_mode=None,
-                    link_preview_options=LinkPreviewOptions(is_disabled=True),
-                    reply_parameters=reply_parameters,
-                    request_timeout=SEND_TIMEOUT,
-                )
+                try:
+                    message = await self._send_once(chat, topic, text, reply_parameters)
+                except TelegramBadRequest as exc:
+                    if reply_parameters is None or REPLY_TARGET_MISSING not in str(exc):
+                        raise
+                    reply_degraded = True
+                    # The forum-topic API ignores the flag and refused the
+                    # deleted target; deliver the message standalone once,
+                    # inlining the budgeted reply fallback so the delivered
+                    # text keeps the reply context.
+                    degraded_text = (
+                        REPLY_FALLBACK_TEMPLATE.format(
+                            quote=reply_fallback_text, text=text
+                        )
+                        if reply_fallback_text
+                        else text
+                    )
+                    message = await self._send_once(chat, topic, degraded_text, None)
         except TelegramRetryAfter as exc:
             raise AdapterSendError(
                 "Telegram requested a retry delay", retry_after_seconds=exc.retry_after
@@ -210,3 +251,21 @@ class TelegramSession:
             raise AdapterPermanentError(
                 "Telegram send acceptance is unknown; inspect the chat before replay"
             ) from None
+        return SendOutcome(message, reply_degraded)
+
+    async def _send_once(
+        self,
+        chat: int,
+        topic: int | None,
+        text: str,
+        reply_parameters: ReplyParameters | None,
+    ) -> Message:
+        return await self.bot.send_message(
+            chat,
+            text,
+            message_thread_id=topic,
+            parse_mode=None,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+            reply_parameters=reply_parameters,
+            request_timeout=SEND_TIMEOUT,
+        )

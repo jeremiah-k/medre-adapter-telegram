@@ -241,7 +241,9 @@ class TelegramAdapter(AdapterContract):
         ctx = self.ctx
         sink = ctx.report_delivery_feedback if ctx is not None else None
         try:
-            message = await self._session.send(chat, topic, text, reply_message_id)
+            sent = await self._session.send(
+                chat, topic, text, reply_message_id, reply_fallback_text
+            )
         except asyncio.CancelledError:
             # The service may have accepted the request before cancellation.
             # Core accepts exact-attempt terminal feedback while in_progress.
@@ -264,16 +266,19 @@ class TelegramAdapter(AdapterContract):
                         ctx.logger.warning("Telegram cancelled-send checkpoint failed")
             raise
         if (
-            message.chat.id != chat
-            or topic_id(message) != topic
-            or message.message_id <= 0
+            sent.message.chat.id != chat
+            or topic_id(sent.message) != topic
+            or sent.message.message_id <= 0
         ):
             raise AdapterPermanentError(
                 "Telegram response did not confirm the requested chat or topic; inspect the chat before replay"
             )
         return AdapterHandoffResult(
-            native_message_id=str(message.message_id),
+            native_message_id=str(sent.message.message_id),
             native_channel_id=str(chat),
             native_thread_id=str(topic) if topic is not None else None,
             confirmation_level="remote_service",
+            metadata=(
+                {"telegram": {"reply_degraded": True}} if sent.reply_degraded else {}
+            ),
         )

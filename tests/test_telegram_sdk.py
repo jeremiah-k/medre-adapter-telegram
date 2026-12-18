@@ -22,6 +22,7 @@ pytestmark = pytest.mark.sdk
 CHAT = -1001234567890
 TOPIC = 42
 ADDRESS = f"{CHAT}/{TOPIC}"
+PLAIN = str(CHAT)
 
 
 @pytest.fixture
@@ -574,6 +575,313 @@ async def test_send_passes_reply_parameters_with_explicit_scope(bot):
         assert bot.send_message.await_args_list[-1].kwargs["reply_parameters"] is None
     finally:
         await adapter.stop()
+
+
+async def test_deleted_reply_target_degrades_inline_and_stays_terminal(bot):
+    from aiogram.exceptions import TelegramBadRequest
+
+    bot.send_message.side_effect = [
+        TelegramBadRequest(method=None, message="message to be replied not found"),
+        update(103).message,
+    ]
+    adapter = start_reply_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        handoff = await adapter.deliver(
+            reply_result(
+                {
+                    "text": "Fixture",
+                    "reply_native_ref": "77",
+                    "reply_fallback_text": "Earlier topic",
+                }
+            )
+        )
+        assert handoff.native_message_id == "103"
+        assert handoff.metadata == {"telegram": {"reply_degraded": True}}
+        assert bot.send_message.await_count == 2
+        retry = bot.send_message.await_args_list[-1]
+        assert retry.args == (CHAT, "[replying to: Earlier topic] Fixture")
+        assert retry.kwargs["reply_parameters"] is None
+        assert retry.kwargs["message_thread_id"] == TOPIC
+
+        bot.send_message.side_effect = TelegramBadRequest(
+            method=None, message="chat not found"
+        )
+        bot.send_message.reset_mock()
+        with pytest.raises(AdapterPermanentError, match="rejected the message"):
+            await adapter.deliver(
+                reply_result(
+                    {
+                        "text": "Fixture",
+                        "reply_native_ref": "77",
+                        "reply_fallback_text": "Earlier topic",
+                    }
+                )
+            )
+        assert bot.send_message.await_count == 1
+    finally:
+        await adapter.stop()
+
+
+async def test_deleted_plain_supergroup_target_delivers_on_the_flag(monkeypatch):
+    import json
+
+    from aiogram import Bot
+    from aiogram.client.session.aiohttp import AiohttpSession
+    from aiogram.client.telegram import TelegramAPIServer
+    from aiohttp import web
+
+    from medre.adapters.telegram import session
+
+    send_requests = []
+    deliveries = []
+    message_ids = iter((77, 88))
+    deleted_targets: set[str] = set()
+    close_poll = asyncio.Event()
+
+    async def endpoint(request):
+        method = request.match_info["method"].lower()
+        data = await request.post()
+        if method == "getme":
+            result = {
+                "id": 99,
+                "is_bot": True,
+                "first_name": "Fixture",
+                "can_join_groups": True,
+                "can_read_all_group_messages": True,
+                "supports_guest_queries": False,
+                "supports_inline_queries": False,
+                "needs_inline_query_location": False,
+                "can_connect_to_business": False,
+                "has_main_web_app": False,
+                "has_topics_enabled": False,
+                "allows_users_to_create_topics": False,
+                "has_topic_sidebar": False,
+                "can_manage_bots": False,
+                "supports_join_request_queries": False,
+            }
+        elif method == "getwebhookinfo":
+            result = {
+                "url": "",
+                "has_custom_certificate": False,
+                "pending_update_count": 0,
+            }
+        elif method == "getupdates":
+            if data.get("offset") is None:
+                result = []
+            else:
+                await close_poll.wait()
+                result = []
+        elif method == "sendmessage":
+            send_requests.append(dict(data))
+            reply = (
+                json.loads(data["reply_parameters"])
+                if data.get("reply_parameters")
+                else None
+            )
+            if reply is not None and str(reply["message_id"]) in deleted_targets:
+                # Deleted targets deliver only when the ordinary-chat flag
+                # authorizes the standalone post.
+                if not (
+                    data.get("message_thread_id") is None
+                    and reply.get("allow_sending_without_reply") is True
+                ):
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error_code": 400,
+                            "description": "Bad Request: message to be replied not found",
+                        },
+                        status=400,
+                    )
+            message_id = next(message_ids)
+            deliveries.append(message_id)
+            result = update(message_id, topic=None).message.model_dump(
+                mode="json", by_alias=True, exclude_none=True
+            )
+        else:
+            raise web.HTTPNotFound()
+        return web.json_response({"ok": True, "result": result})
+
+    server = web.Application()
+    server.router.add_post("/bot{token}/{method}", endpoint)
+    runner = web.AppRunner(server, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        api = TelegramAPIServer.from_base(f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(
+            session, "Bot", lambda token: Bot(token, session=AiohttpSession(api=api))
+        )
+        adapter = TelegramAdapter(
+            TelegramConfig("telegram_bridge", (PLAIN,), "99:loopback-fixture")
+        )
+        await adapter.start(context(admit_inbound=AsyncMock()))
+        try:
+            seeded = await adapter.deliver(
+                RenderingResult("source", "telegram_bridge", PLAIN, {"text": "Seeded"})
+            )
+            assert seeded.native_message_id == "77"
+            deleted_targets.add("77")
+            handoff = await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "telegram_bridge",
+                    PLAIN,
+                    {
+                        "text": "Fixture",
+                        "reply_native_ref": "77",
+                        "reply_fallback_text": "Deleted topic",
+                    },
+                )
+            )
+            assert handoff.native_message_id == "88"
+            # The flag alone carries the deleted target: one request, one
+            # delivered message, no observed degradation.
+            assert len(send_requests) == 2
+            assert json.loads(send_requests[1]["reply_parameters"]) == {
+                "chat_id": CHAT,
+                "message_id": 77,
+                "allow_sending_without_reply": True,
+            }
+            assert "message_thread_id" not in send_requests[1]
+            assert handoff.metadata == {}
+            assert deliveries == [77, 88]
+        finally:
+            close_poll.set()
+            await adapter.stop()
+    finally:
+        await runner.cleanup()
+
+
+async def test_deleted_forum_topic_target_refuses_then_degrades_inline(monkeypatch):
+    import json
+
+    from aiogram import Bot
+    from aiogram.client.session.aiohttp import AiohttpSession
+    from aiogram.client.telegram import TelegramAPIServer
+    from aiohttp import web
+
+    from medre.adapters.telegram import session
+
+    send_requests = []
+    deliveries = []
+    message_ids = iter((77, 88))
+    deleted_targets: set[str] = set()
+    close_poll = asyncio.Event()
+
+    async def endpoint(request):
+        method = request.match_info["method"].lower()
+        data = await request.post()
+        if method == "getme":
+            result = {
+                "id": 99,
+                "is_bot": True,
+                "first_name": "Fixture",
+                "can_join_groups": True,
+                "can_read_all_group_messages": True,
+                "supports_guest_queries": False,
+                "supports_inline_queries": False,
+                "needs_inline_query_location": False,
+                "can_connect_to_business": False,
+                "has_main_web_app": False,
+                "has_topics_enabled": False,
+                "allows_users_to_create_topics": False,
+                "has_topic_sidebar": False,
+                "can_manage_bots": False,
+                "supports_join_request_queries": False,
+            }
+        elif method == "getwebhookinfo":
+            result = {
+                "url": "",
+                "has_custom_certificate": False,
+                "pending_update_count": 0,
+            }
+        elif method == "getupdates":
+            if data.get("offset") is None:
+                result = []
+            else:
+                await close_poll.wait()
+                result = []
+        elif method == "sendmessage":
+            send_requests.append(dict(data))
+            reply = (
+                json.loads(data["reply_parameters"])
+                if data.get("reply_parameters")
+                else None
+            )
+            # The forum-topic API treats allow_sending_without_reply as
+            # always false: a deleted target refuses any reply attempt.
+            if reply is not None and str(reply["message_id"]) in deleted_targets:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error_code": 400,
+                        "description": "Bad Request: message to be replied not found",
+                    },
+                    status=400,
+                )
+            message_id = next(message_ids)
+            deliveries.append(message_id)
+            result = update(message_id).message.model_dump(
+                mode="json", by_alias=True, exclude_none=True
+            )
+        else:
+            raise web.HTTPNotFound()
+        return web.json_response({"ok": True, "result": result})
+
+    server = web.Application()
+    server.router.add_post("/bot{token}/{method}", endpoint)
+    runner = web.AppRunner(server, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        api = TelegramAPIServer.from_base(f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(
+            session, "Bot", lambda token: Bot(token, session=AiohttpSession(api=api))
+        )
+        adapter = TelegramAdapter(
+            TelegramConfig("telegram_bridge", (ADDRESS,), "99:loopback-fixture")
+        )
+        await adapter.start(context(admit_inbound=AsyncMock()))
+        try:
+            seeded = await adapter.deliver(
+                RenderingResult(
+                    "source", "telegram_bridge", ADDRESS, {"text": "Seeded"}
+                )
+            )
+            assert seeded.native_message_id == "77"
+            deleted_targets.add("77")
+            handoff = await adapter.deliver(
+                reply_result(
+                    {
+                        "text": "Fixture",
+                        "reply_native_ref": "77",
+                        "reply_fallback_text": "Deleted topic",
+                    }
+                )
+            )
+            assert handoff.native_message_id == "88"
+            # Refusal once on the flagged reply, standalone re-send once:
+            # exactly one message delivers, and the handoff records the
+            # degradation.
+            assert len(send_requests) == 3
+            assert json.loads(send_requests[1]["reply_parameters"]) == {
+                "chat_id": CHAT,
+                "message_id": 77,
+            }
+            assert send_requests[2]["text"] == "[replying to: Deleted topic] Fixture"
+            assert "reply_parameters" not in send_requests[2]
+            assert send_requests[2]["message_thread_id"] == str(TOPIC)
+            assert handoff.metadata == {"telegram": {"reply_degraded": True}}
+            assert deliveries == [77, 88]
+        finally:
+            close_poll.set()
+            await adapter.stop()
+    finally:
+        await runner.cleanup()
 
 
 async def test_bot_api_wire_carries_reply_parameters(monkeypatch):
