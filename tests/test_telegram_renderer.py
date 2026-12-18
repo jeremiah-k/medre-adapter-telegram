@@ -16,11 +16,15 @@ replies keep the readable inline fallback.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from medre.core.contracts import AdapterContext, AdapterPermanentError
 from medre.core.events import (
     CanonicalEvent,
     EventKind,
@@ -29,7 +33,7 @@ from medre.core.events import (
     NativeMetadata,
 )
 from medre.core.events.canonical import NativeRef, RelationTargetFact
-from medre.core.rendering.renderer import RenderingContext
+from medre.core.rendering.renderer import RenderingContext, RenderingResult
 from msgspec.structs import replace as replace_event
 
 from medre.adapters.telegram.config import (
@@ -37,6 +41,8 @@ from medre.adapters.telegram.config import (
     SAMPLE_CHANNEL,
     TelegramConfig,
 )
+from medre.adapters.telegram.fake import FakeTelegramAdapter
+from medre.adapters.telegram.profile import CAPABILITIES
 from medre.adapters.telegram.renderer import TelegramRenderer
 
 TARGET = "tg-bridge"
@@ -430,3 +436,133 @@ async def test_unrepresented_relations_still_report_their_fallback(renderer):
     assert result.payload["reply_native_ref"] == REPLY_ID
     assert "[thread on: Earlier topic]" in result.payload["text"]
     assert result.fallback_applied == "relation_thread"
+
+
+# ---------------------------------------------------------------------------
+# Fake and capability coherence
+# ---------------------------------------------------------------------------
+
+
+async def started_fake():
+    fake = FakeTelegramAdapter("tg-fake")
+    ctx = AdapterContext(
+        adapter_id="tg-fake",
+        publish_inbound=AsyncMock(),
+        logger=logging.getLogger(__name__),
+        clock=lambda: datetime.now(timezone.utc),
+        shutdown_event=asyncio.Event(),
+    )
+    await fake.start(ctx)
+    return fake
+
+
+def test_capability_declares_native_replies_shared_by_fake_and_real():
+    assert CAPABILITIES.replies == "native"
+
+
+async def test_fake_health_carries_the_shared_declaration():
+    fake = await started_fake()
+    try:
+        assert (await fake.health_check()).capabilities is CAPABILITIES
+    finally:
+        await fake.stop()
+
+
+def test_fake_event_can_carry_a_reply_relation():
+    fake = FakeTelegramAdapter("tg-fake")
+    event = fake.make_event(
+        text="hello", event_kind="message.text", reply_to_native_id="77"
+    )
+    assert event.event_id.startswith(f"telegram:tg-fake:{SAMPLE_CHANNEL}:")
+    assert len(event.relations) == 1
+    relation = event.relations[0]
+    assert relation.relation_type == "reply"
+    assert relation.target_event_id is None
+    assert relation.target_fact is None
+    assert relation.target_native_ref == NativeRef("tg-fake", SAMPLE_CHANNEL, "77")
+
+
+async def test_fake_deliver_shares_the_real_payload_contract():
+    fake = await started_fake()
+    try:
+        handoff = await fake.deliver(
+            RenderingResult(
+                "src",
+                "tg-fake",
+                SAMPLE_CHANNEL,
+                {
+                    "text": "hi",
+                    "reply_native_ref": REPLY_ID,
+                    "reply_fallback_text": "Earlier topic",
+                },
+            )
+        )
+        assert handoff.native_channel_id == SAMPLE_CHANNEL
+        with pytest.raises(AdapterPermanentError, match="unexpected"):
+            await fake.deliver(
+                RenderingResult(
+                    "src", "tg-fake", SAMPLE_CHANNEL, {"text": "hi", "bogus": True}
+                )
+            )
+    finally:
+        await fake.stop()
+
+
+async def test_fake_deliver_splits_topic_addresses_like_the_real_adapter():
+    fake = await started_fake()
+    try:
+        handoff = await fake.deliver(
+            RenderingResult("src", "tg-fake", f"{SAMPLE_CHANNEL}/7", {"text": "hi"})
+        )
+        assert handoff.native_channel_id == SAMPLE_CHANNEL
+        assert handoff.native_thread_id == "7"
+        plain = await fake.deliver(
+            RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "hi"})
+        )
+        assert plain.native_channel_id == SAMPLE_CHANNEL
+        assert plain.native_thread_id is None
+    finally:
+        await fake.stop()
+
+
+async def test_fake_produced_ids_round_trip_as_native_reply_targets(renderer):
+    fake = await started_fake()
+    try:
+        seeded = await fake.deliver(
+            RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "seed"})
+        )
+        produced = seeded.native_message_id
+        assert produced.isascii() and produced.isdigit() and int(produced) > 0
+        event = fake.make_event(
+            text="hello", event_kind="message.text", reply_to_native_id=produced
+        )
+        assert event.relations[0].target_native_ref == NativeRef(
+            "tg-fake", SAMPLE_CHANNEL, produced
+        )
+        relation = EventRelation(
+            relation_type="reply",
+            target_event_id="tg-target",
+            target_native_ref=NativeRef(TARGET, SAMPLE_CHANNEL, produced),
+            key=None,
+            fallback_text="Earlier topic",
+            metadata={},
+            target_fact=RelationTargetFact(
+                status="bound",
+                adapter=TARGET,
+                native_channel_id=SAMPLE_CHANNEL,
+                native_message_id=produced,
+                direction="outbound",
+            ),
+        )
+        result = await render(
+            renderer,
+            replace_event(message(), relations=(relation,)),
+            target_channel=CHANNEL,
+        )
+        assert result.payload["reply_native_ref"] == produced
+        replayed = await fake.deliver(
+            RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, result.payload)
+        )
+        assert replayed.native_message_id.isdigit()
+    finally:
+        await fake.stop()

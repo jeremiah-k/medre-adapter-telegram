@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from datetime import datetime
-from uuid import uuid4
+from itertools import count
 
 from medre.adapters.metadata import current_namespace, versioned_namespace
 from medre.core.events.canonical import CanonicalEvent, EventRelation, NativeRef
@@ -10,6 +10,11 @@ from medre.core.events.kinds import EventKind
 from medre.core.events.metadata import EventMetadata, NativeMetadata
 
 from .config import SAMPLE_CHANNEL
+
+# Fake message IDs are unique positive decimal strings so that reply
+# relations seeded from a fake-produced ID pass every decimal native-ID
+# gate between the fake, the renderer, and core.
+_FAKE_MESSAGE_IDS = count(1)
 
 
 def namespace(data: Mapping[str, object]) -> Mapping[str, object]:
@@ -89,7 +94,7 @@ def fake_event(
         adapter_id,
         chat_id=SAMPLE_CHANNEL,
         thread_id=None,
-        message_id=uuid4().hex,
+        message_id=str(next(_FAKE_MESSAGE_IDS)),
         text=text,
         timestamp=timestamp,
         author_id="2",
