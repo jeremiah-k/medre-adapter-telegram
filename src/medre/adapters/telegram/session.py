@@ -226,7 +226,11 @@ class TelegramSession:
                         REPLY_FALLBACK_TEMPLATE.format(
                             quote=reply_fallback_text, text=text
                         )
-                        if reply_fallback_text
+                        # The renderer emits "" when the quote budget is 0
+                        # after reserving the wrapper, and the adapter
+                        # passes the empty string through: only an absent
+                        # fallback skips the wrapper.
+                        if reply_fallback_text is not None
                         else text
                     )
                     message = await self._send_once(chat, topic, degraded_text, None)

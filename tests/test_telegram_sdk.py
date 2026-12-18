@@ -623,6 +623,40 @@ async def test_deleted_reply_target_degrades_inline_and_stays_terminal(bot):
         await adapter.stop()
 
 
+async def test_empty_budgeted_quote_still_keeps_the_degraded_marker(bot):
+    # A body that consumes the character budget down to the reserved
+    # wrapper renders reply_fallback_text="", and the adapter passes the
+    # empty string through: the missing-target re-send must still compose
+    # the [replying to: ] marker around it and mark the degradation.
+    from aiogram.exceptions import TelegramBadRequest
+
+    bot.send_message.side_effect = [
+        TelegramBadRequest(method=None, message="message to be replied not found"),
+        update(104).message,
+    ]
+    adapter = start_reply_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        handoff = await adapter.deliver(
+            reply_result(
+                {
+                    "text": "Fixture",
+                    "reply_native_ref": "77",
+                    "reply_fallback_text": "",
+                }
+            )
+        )
+        assert handoff.native_message_id == "104"
+        assert handoff.metadata == {"telegram": {"reply_degraded": True}}
+        assert bot.send_message.await_count == 2
+        retry = bot.send_message.await_args_list[-1]
+        assert retry.args == (CHAT, "[replying to: ] Fixture")
+        assert retry.kwargs["reply_parameters"] is None
+        assert retry.kwargs["message_thread_id"] == TOPIC
+    finally:
+        await adapter.stop()
+
+
 async def test_deleted_plain_supergroup_target_delivers_on_the_flag(monkeypatch):
     import json
 
