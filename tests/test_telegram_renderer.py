@@ -373,6 +373,21 @@ async def test_bound_reply_represents_the_relation_natively(renderer):
         MALFORMED_ID_FACT,
     ],
 )
+async def test_bound_reply_keeps_the_kind_specific_text(renderer):
+    event = replace_event(
+        message(),
+        event_kind=EventKind.PRESENCE_CHANGED,
+        payload={"user": "River", "status": "away"},
+        relations=(reply_relation(),),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    # Core's kind-specific extraction describes presence events; the bound
+    # reply rides the native ref instead of degrading the description away.
+    assert result.payload["text"] == "[MA] River: River is now away"
+    assert result.payload["reply_native_ref"] == REPLY_ID
+    assert "[replying to:" not in result.payload["text"]
+
+
 async def test_unresolved_reply_keeps_the_inline_fallback(renderer, fact):
     event = replace_event(message(), relations=(reply_relation(fact),))
     result = await render(renderer, event, target_channel=CHANNEL)

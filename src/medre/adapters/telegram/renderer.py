@@ -55,7 +55,6 @@ from medre.core.rendering.attribution import (
     resolve_relay_attribution,
 )
 from medre.core.rendering.relations import (
-    compose_relation_text,
     destination_native_message_id,
     relation_target_display,
 )
@@ -67,10 +66,10 @@ from medre.core.rendering.renderer import (
 from medre.core.rendering.text import TextRenderer
 from medre.core.rendering.text_helpers import (
     extract_event_text,
-    extract_message_body,
     truncate_text,
     truncate_text_bytes,
 )
+from msgspec.structs import replace as replace_event
 
 from .config import REPLY_FALLBACK_TEMPLATE, parse_address, parse_message_id
 
@@ -166,8 +165,16 @@ class TelegramRenderer:
         reply_binding = _bound_reply(event, ctx)
         if reply_binding is not None:
             reply_relation, reply_native_id = reply_binding
-            text = compose_relation_text(
-                event, extract_message_body(event), represented=(reply_relation,)
+            # Core's extract_event_text carries the kind-specific text (for
+            # example a presence description); the natively represented reply
+            # is lifted out so only the remaining relations degrade inline.
+            text = extract_event_text(
+                replace_event(
+                    event,
+                    relations=tuple(
+                        rel for rel in event.relations if rel is not reply_relation
+                    ),
+                )
             )
         else:
             reply_relation = None
