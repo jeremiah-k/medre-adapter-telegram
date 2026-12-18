@@ -66,14 +66,16 @@ offset or `allowed_updates` parameter is sent, so Telegram keeps every
 update pending for the runtime poller and retains its existing update
 subscription. The subscription must include messages. Private-chat topic
 addresses are not supported by this adapter; use an ordinary private chat
-or a forum topic in a supergroup. Use it with the same bot and only while its poller is stopped. A
-full batch without a marker can mean older updates precede it, and
-repeating the command does not advance that batch. Prefer letting the
-original poller process its backlog, then stop it and send a fresh
-marker, or use a disposable bot with no pending updates. Advancing
-`getUpdates` with a higher offset acknowledges older updates, and
-dropping pending updates discards them; neither is part of this command.
-Do not discard updates belonging to another deployment.
+or a forum topic in a supergroup.
+
+Use it with the same bot and only while its poller is stopped. A full batch
+without a marker can mean older updates precede it, and repeating the
+command does not advance that batch. Prefer letting the original poller
+process its backlog, then stop it and send a fresh marker, or use a
+disposable bot with no pending updates. Advancing `getUpdates` with a
+higher offset acknowledges older updates, and dropping pending updates
+discards them; neither is part of this command. Do not discard updates
+belonging to another deployment.
 
 ## Author the connection
 
