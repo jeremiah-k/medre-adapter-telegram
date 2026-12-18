@@ -16,7 +16,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramUnauthorizedError,
 )
-from aiogram.types import LinkPreviewOptions, Message, Update
+from aiogram.types import LinkPreviewOptions, Message, ReplyParameters, Update
 from aiogram.utils.token import TokenValidationError
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
@@ -158,7 +158,26 @@ class TelegramSession:
             self.healthy = False
             await self.bot.session.close()
 
-    async def send(self, chat: int, topic: int | None, text: str) -> Message:
+    async def send(
+        self,
+        chat: int,
+        topic: int | None,
+        text: str,
+        reply_message_id: int | None = None,
+    ) -> Message:
+        """Send one plain-text message, optionally as a native reply.
+
+        The reply target is pinned to the destination chat explicitly:
+        Telegram replies resolve within one chat, and forum topics share
+        that chat-scoped message ID space, so ``ReplyParameters`` carries
+        both the chat and the message ID while ``message_thread_id`` keeps
+        the topic scope of the outgoing message itself.
+        """
+        reply_parameters = (
+            ReplyParameters(chat_id=chat, message_id=reply_message_id)
+            if reply_message_id is not None
+            else None
+        )
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
                 return await self.bot.send_message(
@@ -167,6 +186,7 @@ class TelegramSession:
                     message_thread_id=topic,
                     parse_mode=None,
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    reply_parameters=reply_parameters,
                     request_timeout=SEND_TIMEOUT,
                 )
         except TelegramRetryAfter as exc:
