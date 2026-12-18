@@ -30,7 +30,7 @@ Start from a two-adapter pairing that matches the transport on the other
 end, or from a multi-adapter file when one runtime serves several
 conversations at once.
 
-### Mesh and off-grid transports
+## Mesh and off-grid transports
 
 | Example                                              | Adapters              | Purpose                                                |
 | ---------------------------------------------------- | --------------------- | ------------------------------------------------------ |
@@ -39,14 +39,14 @@ conversations at once.
 | [bitchat-telegram.yaml](bitchat-telegram.yaml)       | Bitchat + Telegram    | Carry a Bitchat room into a Telegram chat.             |
 | [lxmf-telegram.yaml](lxmf-telegram.yaml)             | LXMF + Telegram       | Carry an LXMF destination into a Telegram chat.        |
 
-### Privacy-focused chat transports
+## Privacy-focused chat transports
 
 | Example                                      | Adapters          | Purpose                                                     |
 | -------------------------------------------- | ----------------- | ----------------------------------------------------------- |
 | [matrix-telegram.yaml](matrix-telegram.yaml) | Matrix + Telegram | Pair a Matrix room with a Telegram chat (unencrypted room). |
 | [xmpp-telegram.yaml](xmpp-telegram.yaml)     | XMPP + Telegram   | Pair an XMPP conference room with a Telegram chat.          |
 
-### Multi-adapter reference configurations
+## Multi-adapter reference configurations
 
 | Example                                                                                              | Adapters                                            | Purpose                                                       |
 | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------- |
