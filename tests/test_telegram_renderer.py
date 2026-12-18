@@ -363,16 +363,6 @@ async def test_bound_reply_represents_the_relation_natively(renderer):
     assert result.fallback_applied is None
 
 
-@pytest.mark.parametrize(
-    "fact",
-    [
-        OUT_OF_SCOPE_FACT,
-        None,
-        WRONG_ADAPTER_FACT,
-        WRONG_CHAT_FACT,
-        MALFORMED_ID_FACT,
-    ],
-)
 async def test_bound_reply_keeps_the_kind_specific_text(renderer):
     event = replace_event(
         message(),
@@ -388,6 +378,16 @@ async def test_bound_reply_keeps_the_kind_specific_text(renderer):
     assert "[replying to:" not in result.payload["text"]
 
 
+@pytest.mark.parametrize(
+    "fact",
+    [
+        OUT_OF_SCOPE_FACT,
+        None,
+        WRONG_ADAPTER_FACT,
+        WRONG_CHAT_FACT,
+        MALFORMED_ID_FACT,
+    ],
+)
 async def test_unresolved_reply_keeps_the_inline_fallback(renderer, fact):
     event = replace_event(message(), relations=(reply_relation(fact),))
     result = await render(renderer, event, target_channel=CHANNEL)
