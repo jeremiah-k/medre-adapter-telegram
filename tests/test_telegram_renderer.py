@@ -498,6 +498,20 @@ def test_fake_event_can_carry_a_reply_relation():
     assert relation.target_native_ref == NativeRef("tg-fake", SAMPLE_CHANNEL, "77")
 
 
+async def test_fake_ingress_and_delivery_share_one_id_allocator():
+    fake = await started_fake()
+    try:
+        delivered = await fake.deliver(
+            RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "hi"})
+        )
+        event = fake.make_event(text="hello", event_kind="message.text")
+        ingress_id = event.source_native_ref.native_message_id
+        assert ingress_id.isascii() and ingress_id.isdigit() and int(ingress_id) > 0
+        assert ingress_id != delivered.native_message_id
+    finally:
+        await fake.stop()
+
+
 async def test_fake_deliver_shares_the_real_payload_contract():
     fake = await started_fake()
     try:

@@ -2,7 +2,6 @@
 
 from collections.abc import Mapping
 from datetime import datetime
-from itertools import count
 
 from medre.adapters.metadata import current_namespace, versioned_namespace
 from medre.core.events.canonical import CanonicalEvent, EventRelation, NativeRef
@@ -10,11 +9,6 @@ from medre.core.events.kinds import EventKind
 from medre.core.events.metadata import EventMetadata, NativeMetadata
 
 from .config import SAMPLE_CHANNEL
-
-# Fake message IDs are unique positive decimal strings so that reply
-# relations seeded from a fake-produced ID pass every decimal native-ID
-# gate between the fake, the renderer, and core.
-_FAKE_MESSAGE_IDS = count(1)
 
 
 def namespace(data: Mapping[str, object]) -> Mapping[str, object]:
@@ -88,13 +82,24 @@ def message_event(
 
 
 def fake_event(
-    adapter_id: str, text: str, timestamp: datetime, reply: NativeRef | None = None
+    adapter_id: str,
+    text: str,
+    timestamp: datetime,
+    reply: NativeRef | None = None,
+    *,
+    message_id: str,
 ) -> CanonicalEvent:
+    """Build one fake ingress event with the adapter-supplied message ID.
+
+    The caller's allocator owns the ID: unique positive decimal strings so
+    that reply relations seeded from a fake-produced ID pass every decimal
+    native-ID gate between the fake, the renderer, and core.
+    """
     return message_event(
         adapter_id,
         chat_id=SAMPLE_CHANNEL,
         thread_id=None,
-        message_id=str(next(_FAKE_MESSAGE_IDS)),
+        message_id=message_id,
         text=text,
         timestamp=timestamp,
         author_id="2",

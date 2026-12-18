@@ -30,6 +30,9 @@ class FakeTelegramAdapter(AdapterContract):
         self.adapter_id = adapter_id
         self._capabilities = CAPABILITIES
         self.ctx: AdapterContext | None = None
+        # One allocator feeds both ingress (make_event) and delivery
+        # (deliver) so this fake's own message IDs never collide and stay
+        # unique positive decimals, reusable as reply targets.
         self._native_ids = count(1)
 
     async def start(self, ctx: AdapterContext) -> None:
@@ -60,7 +63,13 @@ class FakeTelegramAdapter(AdapterContract):
             if reply_to_native_id is not None
             else None
         )
-        return fake_event(self.adapter_id, text, timestamp, reply=reply)
+        return fake_event(
+            self.adapter_id,
+            text,
+            timestamp,
+            reply=reply,
+            message_id=str(next(self._native_ids)),
+        )
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         if not self.ctx:
