@@ -559,6 +559,20 @@ async def test_fake_ingress_and_delivery_share_one_id_allocator():
         await fake.stop()
 
 
+def test_fake_instances_of_one_adapter_continue_one_id_namespace():
+    first = FakeTelegramAdapter("tg-fake")
+    second = FakeTelegramAdapter("tg-fake")
+    seeded = first.make_event(text="hello", event_kind="message.text")
+    replayed = second.make_event(text="hello", event_kind="message.text")
+    # A new instance continues the adapter's module-level namespace instead
+    # of restarting at 1, so the canonical event IDs never collide.
+    assert (
+        seeded.source_native_ref.native_message_id
+        != replayed.source_native_ref.native_message_id
+    )
+    assert seeded.event_id != replayed.event_id
+
+
 async def test_fake_deliver_shares_the_real_payload_contract():
     fake = await started_fake()
     try:

@@ -1,5 +1,7 @@
 """Network-free Telegram adapter used by configuration smoke tests."""
 
+from __future__ import annotations
+
 from datetime import UTC, datetime
 from itertools import count
 
@@ -20,6 +22,21 @@ from .config import SAMPLE_CHANNEL, parse_address
 from .events import fake_event
 from .profile import CAPABILITIES, VERSION
 
+# One allocator per adapter ID, held at module level so a new fake
+# instance continues that adapter's namespace instead of restarting at 1
+# and re-minting IDs of events another instance already carried. Ingress
+# (make_event) and delivery (deliver) share it, keeping IDs unique
+# positive decimals usable as reply targets.
+_NATIVE_IDS: dict[str, count[int]] = {}
+
+
+def _next_native_id(adapter_id: str) -> str:
+    allocator = _NATIVE_IDS.get(adapter_id)
+    if allocator is None:
+        allocator = count(1)
+        _NATIVE_IDS[adapter_id] = allocator
+    return str(next(allocator))
+
 
 class FakeTelegramAdapter(AdapterContract):
     platform = "telegram"
@@ -30,10 +47,6 @@ class FakeTelegramAdapter(AdapterContract):
         self.adapter_id = adapter_id
         self._capabilities = CAPABILITIES
         self.ctx: AdapterContext | None = None
-        # One allocator feeds both ingress (make_event) and delivery
-        # (deliver) so this fake's own message IDs never collide and stay
-        # unique positive decimals, reusable as reply targets.
-        self._native_ids = count(1)
 
     async def start(self, ctx: AdapterContext) -> None:
         self.ctx = ctx
@@ -68,7 +81,7 @@ class FakeTelegramAdapter(AdapterContract):
             text,
             timestamp,
             reply=reply,
-            message_id=str(next(self._native_ids)),
+            message_id=_next_native_id(self.adapter_id),
         )
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
@@ -79,7 +92,7 @@ class FakeTelegramAdapter(AdapterContract):
         native_reply_id(result.payload)
         chat, topic = parse_address(result.target_channel or SAMPLE_CHANNEL)
         return AdapterHandoffResult(
-            native_message_id=str(next(self._native_ids)),
+            native_message_id=_next_native_id(self.adapter_id),
             native_channel_id=str(chat),
             native_thread_id=str(topic) if topic is not None else None,
             confirmation_level="remote_service",
