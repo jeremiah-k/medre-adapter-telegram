@@ -423,6 +423,22 @@ async def test_reply_fallback_text_stays_within_the_char_budget(renderer):
     assert result.metadata["reply_fallback_truncated"] is True
 
 
+async def test_oversized_bound_body_leaves_the_composed_fallback_in_budget(renderer):
+    event = replace_event(message(text="x" * 120), relations=(reply_relation(),))
+    result = await render(renderer, event, max_text_chars=60, target_channel=CHANNEL)
+    composed = REPLY_FALLBACK_TEMPLATE.format(
+        quote=result.payload["reply_fallback_text"], text=result.payload["text"]
+    )
+    wrapper = len(REPLY_FALLBACK_TEMPLATE.format(quote="", text=""))
+    # The body yields to the reserved wrapper before truncation, so the
+    # composed degraded re-send the delivery gate checks stays within budget
+    # and the quote keeps whatever budget remains.
+    assert len(composed) <= 60
+    assert len(result.payload["text"]) == 60 - wrapper
+    assert result.payload["reply_fallback_text"] == ""
+    assert result.metadata["reply_fallback_truncated"] is True
+
+
 async def test_unrepresented_relations_still_report_their_fallback(renderer):
     thread_relation = EventRelation(
         relation_type="thread",

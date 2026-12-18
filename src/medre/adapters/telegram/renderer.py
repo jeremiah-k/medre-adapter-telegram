@@ -32,7 +32,9 @@ Truncation is reported in rendering metadata, never hidden.
 **Native replies.** A destination-bound reply relation renders as a native
 Telegram reply: the payload carries ``reply_native_ref`` plus a
 budget-checked ``reply_fallback_text`` pair, and the reply prose is not
-duplicated inline. Binding resolves through core
+duplicated inline. The composed degraded re-send shares the body's budget:
+the empty fallback wrapper is reserved before the body is truncated and the
+quote is cut to whatever budget remains. Binding resolves through core
 ``destination_native_message_id`` with ``require_fact=True`` — raw native
 references never drive sends — scoped to the destination chat, because
 Telegram message IDs are chat-scoped and forum topics share that ID space.
@@ -230,7 +232,17 @@ class TelegramRenderer:
         max_text_chars = max(0, min(selected_max_text_chars, TEXT_CHARS_LIMIT))
 
         original_length = len(text)
-        text, truncated_chars = truncate_text(text, max_text_chars=max_text_chars)
+        if reply_binding is not None:
+            # The delivery gate composes the degraded re-send as
+            # REPLY_FALLBACK_TEMPLATE.format(quote=..., text=...), so the
+            # empty wrapper is reserved from the budget before the body is
+            # truncated and the quote receives whatever budget remains.
+            wrapper_chars = len(REPLY_FALLBACK_TEMPLATE.format(quote="", text=""))
+            body_char_budget = max(0, max_text_chars - wrapper_chars)
+        else:
+            wrapper_chars = 0
+            body_char_budget = max_text_chars
+        text, truncated_chars = truncate_text(text, max_text_chars=body_char_budget)
         text, truncated_bytes, _, _ = truncate_text_bytes(text, ctx.max_text_bytes)
         was_truncated = truncated_chars or truncated_bytes
         if has_body and len(text) <= len(rendered_prefix):
@@ -246,11 +258,15 @@ class TelegramRenderer:
         }
         if reply_binding is not None:
             fallback_quote = " ".join(relation_target_display(reply_relation).split())
-            wrapper = len(REPLY_FALLBACK_TEMPLATE.format(quote="", text=""))
-            quote_budget = max(max_text_chars - len(text) - wrapper, 0)
-            metadata["reply_fallback_truncated"] = len(fallback_quote) > quote_budget
+            quote_budget = max(0, max_text_chars - len(text) - wrapper_chars)
+            fallback_quote, quote_truncated = truncate_text(
+                fallback_quote, max_text_chars=quote_budget
+            )
+            metadata["reply_fallback_truncated"] = bool(
+                was_truncated or quote_truncated
+            )
             content["reply_native_ref"] = reply_native_id
-            content["reply_fallback_text"] = fallback_quote[:quote_budget]
+            content["reply_fallback_text"] = fallback_quote
 
         represented = () if reply_relation is None else (reply_relation,)
         relation = next(
