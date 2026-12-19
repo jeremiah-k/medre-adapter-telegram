@@ -259,6 +259,40 @@ class TelegramSession:
             ) from None
         return SendOutcome(message, reply_degraded)
 
+    async def send_typing(self, chat: int, topic: int | None) -> None:
+        """Show the transient composing indicator as one chat action.
+
+        The indicator expires on its own after about five seconds or when the
+        bot's next message lands, and Telegram offers no explicit stop, so a
+        clear update never crosses the wire. Refusals are sanitized and
+        terminal: the runtime counts typing failures without surface noise.
+        """
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await self.bot.send_chat_action(
+                    chat,
+                    "typing",
+                    message_thread_id=topic,
+                    request_timeout=SEND_TIMEOUT,
+                )
+        except TelegramRetryAfter as exc:
+            raise AdapterSendError(
+                "Telegram requested a retry delay", retry_after_seconds=exc.retry_after
+            ) from None
+        except (
+            TelegramBadRequest,
+            TelegramForbiddenError,
+            TelegramNotFound,
+            TelegramUnauthorizedError,
+        ):
+            raise AdapterPermanentError(
+                "Telegram rejected the typing indicator; check bot access and the chat or topic ID"
+            ) from None
+        except Exception:
+            raise AdapterPermanentError(
+                "Telegram typing acceptance is unknown"
+            ) from None
+
     async def _send_once(
         self,
         chat: int,

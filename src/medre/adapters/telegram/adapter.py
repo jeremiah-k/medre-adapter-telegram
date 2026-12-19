@@ -64,6 +64,7 @@ def native_reply_id(payload: Mapping[str, object]) -> int | None:
 
 if TYPE_CHECKING:
     from aiogram.types import Message
+    from medre.core.contracts.typing import TypingUpdate
     from medre.core.rendering.renderer import RenderingResult
 
     from .session import TelegramSession
@@ -166,6 +167,30 @@ class TelegramAdapter(AdapterContract):
             await self.admit_inbound(event, provenance)
         except DuplicateEventError:
             pass
+
+    async def send_typing(self, update: TypingUpdate) -> None:
+        """Port the aggregated relay typing state to one native chat action.
+
+        The destination must be an allowlisted chat or topic; the indicator
+        itself is transient, source-claim-free state that identifies only the
+        relay account. A clear update makes no call: Telegram's indicator
+        expires on its own and cannot be stopped explicitly.
+        """
+        if (
+            self._session is None
+            or not self._accepting
+            or update.target.adapter_id != self.adapter_id
+        ):
+            raise AdapterSendError("Telegram session is unavailable")
+        channel = update.target.channel_id
+        if channel not in self._config.chat_allowlist:
+            raise AdapterPermanentError(
+                "Telegram typing destination must be an allowed chat or topic"
+            )
+        if not update.typing:
+            return
+        chat, topic = parse_address(channel)
+        await self._session.send_typing(chat, topic)
 
     async def stop(self, timeout: float = 5.0) -> None:
         self._accepting = False

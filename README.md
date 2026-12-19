@@ -42,8 +42,13 @@ supergroups, and existing forum topics you list in the configuration.
 Replies are delivered as native Telegram replies when core binds the
 destination target; without a bound target the reply degrades to a
 readable inline `[replying to: ...]` prefix in the message body.
-Reactions, edits, deletes, attachments, and typing notifications are
-outside this release.
+
+While core holds a typing lease for an allowlisted chat or topic, the
+adapter shows the native composing indicator with one `typing` chat
+action. Clearing the lease makes no call: Telegram's indicator expires
+on its own after a few seconds.
+
+Reactions, edits, deletes, and attachments are outside this release.
 
 A message from Matrix can appear as `[MA] River: See you at six`. Add an
 `origin_label` to the source adapter to show a name like `[MA] River/Workshop:`.

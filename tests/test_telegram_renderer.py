@@ -24,7 +24,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from medre.core.contracts import AdapterContext, AdapterPermanentError
+from medre.core.contracts import AdapterContext, AdapterPermanentError, AdapterSendError
 from medre.core.events import (
     CanonicalEvent,
     EventKind,
@@ -614,6 +614,65 @@ async def test_fake_deliver_splits_topic_addresses_like_the_real_adapter():
         assert plain.native_thread_id is None
     finally:
         await fake.stop()
+
+
+# ---------------------------------------------------------------------------
+# Transient typing port
+# ---------------------------------------------------------------------------
+
+
+def typing_update(channel: str, *, typing: bool = True):
+    from medre.core.contracts.typing import TypingTarget, TypingUpdate
+
+    # A zero timeout is the core-side clear; a positive timeout carries the
+    # desired indicator lifetime.
+    return TypingUpdate(TypingTarget("tg-fake", channel), 30.0 if typing else 0.0)
+
+
+async def test_fake_typing_records_the_native_chat_action():
+    fake = await started_fake()
+    try:
+        await fake.send_typing(typing_update(SAMPLE_CHANNEL))
+        assert fake.sent_typing == [(int(SAMPLE_CHANNEL), None)]
+        await fake.send_typing(typing_update(f"{SAMPLE_CHANNEL}/7"))
+        assert fake.sent_typing[-1] == (int(SAMPLE_CHANNEL), 7)
+    finally:
+        await fake.stop()
+
+
+async def test_fake_typing_stopped_refuses_and_records_nothing():
+    fake = FakeTelegramAdapter("tg-fake")
+    with pytest.raises(AdapterPermanentError, match="stopped"):
+        await fake.send_typing(typing_update(SAMPLE_CHANNEL))
+    assert fake.sent_typing == []
+
+
+async def test_fake_typing_refuses_a_foreign_adapter_target():
+    fake = await started_fake()
+    try:
+        from medre.core.contracts.typing import TypingTarget, TypingUpdate
+
+        with pytest.raises(AdapterSendError, match="unavailable"):
+            await fake.send_typing(
+                TypingUpdate(TypingTarget("other-bridge", SAMPLE_CHANNEL), 30.0)
+            )
+        assert fake.sent_typing == []
+    finally:
+        await fake.stop()
+
+
+async def test_fake_typing_refuses_an_unparsable_destination():
+    fake = await started_fake()
+    try:
+        with pytest.raises(AdapterPermanentError, match="chat or topic"):
+            await fake.send_typing(typing_update("not-an-address"))
+        assert fake.sent_typing == []
+    finally:
+        await fake.stop()
+
+
+def test_capability_declares_the_transient_typing_port():
+    assert CAPABILITIES.typing is True
 
 
 async def test_fake_produced_ids_round_trip_as_native_reply_targets(renderer):

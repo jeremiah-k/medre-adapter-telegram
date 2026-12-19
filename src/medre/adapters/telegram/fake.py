@@ -12,7 +12,9 @@ from medre.core.contracts import (
     AdapterInfo,
     AdapterPermanentError,
     AdapterRole,
+    AdapterSendError,
 )
+from medre.core.contracts.typing import TypingUpdate
 from medre.core.events.canonical import CanonicalEvent, NativeRef
 from medre.core.events.kinds import EventKind
 from medre.core.rendering.renderer import RenderingResult
@@ -47,6 +49,25 @@ class FakeTelegramAdapter(AdapterContract):
         self.adapter_id = adapter_id
         self._capabilities = CAPABILITIES
         self.ctx: AdapterContext | None = None
+        # One entry per delivered typing indicator: (chat, topic or None).
+        self.sent_typing: list[tuple[int, int | None]] = []
+
+    async def send_typing(self, update: TypingUpdate) -> None:
+        """Record the native chat action the real adapter would send."""
+        if self.ctx is None:
+            raise AdapterPermanentError("the Telegram fake is stopped")
+        if update.target.adapter_id != self.adapter_id:
+            raise AdapterSendError(
+                "the Telegram fake is unavailable for foreign typing targets"
+            )
+        try:
+            chat, topic = parse_address(update.target.channel_id)
+        except ValueError:
+            raise AdapterPermanentError(
+                "Telegram typing destination must be an allowed chat or topic"
+            ) from None
+        if update.typing:
+            self.sent_typing.append((chat, topic))
 
     async def start(self, ctx: AdapterContext) -> None:
         self.ctx = ctx
