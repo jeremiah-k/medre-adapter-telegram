@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from medre.core.contracts import (
@@ -26,7 +27,7 @@ from .config import (
     parse_message_id,
     parse_reaction_emoji,
 )
-from .events import message_event
+from .events import edit_event, message_event
 from .profile import CAPABILITIES, VERSION
 
 _REPLY_PAYLOAD_KEYS = frozenset({"text", "reply_native_ref", "reply_fallback_text"})
@@ -110,7 +111,7 @@ def native_reply_id(payload: Mapping[str, object]) -> int | None:
 
 
 if TYPE_CHECKING:
-    from aiogram.types import Message
+    from aiogram.types import Message, Update
     from medre.core.contracts.typing import TypingUpdate
     from medre.core.rendering.renderer import RenderingResult
 
@@ -145,7 +146,7 @@ class TelegramAdapter(AdapterContract):
         self._accepting = True
         try:
             self._session = TelegramSession(self._config.bot_token, ctx.logger)
-            await self._session.start(self._on_message)
+            await self._session.start(self._on_update)
         except (Exception, asyncio.CancelledError) as exc:
             try:
                 await self.stop(5)
@@ -155,13 +156,54 @@ class TelegramAdapter(AdapterContract):
                 raise
             raise RuntimeError(startup_reason(exc)) from None
 
-    async def _on_message(self, message: Message) -> None:
-        from .session import topic_id
-
+    async def _on_update(self, update: Update) -> None:
         # This callback controls acknowledgment. An interrupted lifecycle
         # must leave the update pending unless admission already completed.
         if not self._accepting:
             raise RuntimeError("Telegram ingress is stopping")
+        if update.edited_message is not None:
+            await self._admit_edit(update.edited_message)
+            return
+        message = update.message
+        if message is None:
+            return
+        await self._admit_message(message)
+
+    async def _admit_edit(self, message: Message) -> None:
+        from .session import topic_id
+
+        topic = topic_id(message)
+        chat = str(message.chat.id)
+        thread = str(topic) if topic is not None else None
+        address = chat if thread is None else f"{chat}/{thread}"
+        sender = message.from_user
+        if (
+            address not in self._config.chat_allowlist
+            or sender is None
+            or not message.text
+            or message.edit_date is None
+        ):
+            return
+        event = edit_event(
+            self.adapter_id,
+            chat_id=chat,
+            thread_id=thread,
+            message_id=str(message.message_id),
+            text=message.text,
+            # aiogram types edit_date as the raw unix epoch second.
+            edited_at=datetime.fromtimestamp(message.edit_date, tz=UTC),
+            author_id=str(sender.id),
+            author_name=sender.full_name,
+        )
+        provenance = "recovered" if self._is_stale_event(event) else "live"
+        try:
+            await self.admit_inbound(event, provenance)
+        except DuplicateEventError:
+            pass
+
+    async def _admit_message(self, message: Message) -> None:
+        from .session import topic_id
+
         topic = topic_id(message)
         chat = str(message.chat.id)
         thread = str(topic) if topic is not None else None

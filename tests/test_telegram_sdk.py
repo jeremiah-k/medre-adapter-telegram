@@ -64,18 +64,25 @@ def update(
     kind="supergroup",
     reply_to=None,
     external_reply=None,
+    edited=False,
+    text="Example text",
+    message_id=None,
+    edited_at=None,
 ):
     from aiogram.types import Update
 
+    date = int(datetime.now(UTC).timestamp()) if edited_at is None else edited_at
     message = {
-        "message_id": update_id,
+        "message_id": update_id if message_id is None else message_id,
         "chat": {"id": chat, "type": kind},
-        "date": int(datetime.now(UTC).timestamp()),
+        "date": date,
         "from": {"id": sender, "is_bot": bot, "first_name": "Example sender"},
-        "text": "Example text",
+        "text": text,
         "is_topic_message": topic is not None,
         "message_thread_id": topic,
     }
+    if edited:
+        message["edit_date"] = date
     if reply_to is not None:
         message["reply_to_message"] = {
             "message_id": reply_to,
@@ -98,7 +105,103 @@ def update(
             "chat": {"id": chat, "type": kind},
             "message_id": external_reply,
         }
-    return Update.model_validate({"update_id": update_id, "message": message})
+    key = "edited_message" if edited else "message"
+    return Update.model_validate({"update_id": update_id, key: message})
+
+
+async def admit_updates(bot, *updates):
+    """Poll one batch through the real session into the admission sink."""
+    from medre.core.ingress.types import AdmissionResult
+
+    blocked = asyncio.Event()
+    admitted = []
+
+    async def poll(*, timeout, **_):
+        if timeout == 1:
+            return list(updates)
+        blocked.set()
+        await asyncio.Event().wait()
+
+    bot.get_updates.side_effect = poll
+
+    async def admit(event, provenance, *, attachment=None):
+        admitted.append(event)
+        return AdmissionResult(event.event_id, True, provenance, "pending")
+
+    adapter = TelegramAdapter(
+        TelegramConfig("telegram_bridge", (ADDRESS,), "example-secret")
+    )
+    await adapter.start(context(admit_inbound=admit))
+    try:
+        async with asyncio.timeout(4):
+            await blocked.wait()
+    finally:
+        await adapter.stop()
+    return admitted
+
+
+async def test_inbound_edit_carries_distinct_edit_identity(bot):
+    import hashlib
+
+    admitted = await admit_updates(bot, update(31, edited=True, text="Corrected"))
+    assert len(admitted) == 1
+    event = admitted[0]
+    digest = hashlib.sha256(b"Corrected").hexdigest()[:8]
+    epoch = event.timestamp.timestamp()
+    assert event.event_id == (
+        f"telegram:telegram_bridge:{CHAT}:31:edit:{int(epoch)}:{digest}"
+    )
+    assert event.event_kind == "message.edited"
+    assert event.payload == {"text": "Corrected"}
+    assert event.source_native_ref is None
+    assert event.source_channel_id == ADDRESS
+    assert len(event.relations) == 1
+    relation = event.relations[0]
+    assert relation.relation_type == "edit"
+    assert relation.target_event_id is None
+    assert relation.target_fact is None
+    assert relation.target_native_ref == NativeRef(
+        "telegram_bridge", str(CHAT), "31", None
+    )
+
+
+async def test_redelivered_edits_map_to_one_event_id(bot):
+    first = await admit_updates(bot, update(31, edited=True, text="Corrected"))
+    replay = await admit_updates(bot, update(31, edited=True, text="Corrected"))
+    assert len(first) == len(replay) == 1
+    assert first[0].event_id == replay[0].event_id
+
+
+async def test_same_second_edits_of_one_message_stay_distinct(bot):
+    import hashlib
+
+    second = int(datetime.now(UTC).timestamp())
+    admitted = await admit_updates(
+        bot,
+        update(61, edited=True, text="Corrected", message_id=31, edited_at=second),
+        update(62, edited=True, text="Other", message_id=31, edited_at=second),
+    )
+    assert len(admitted) == 2
+    # Both edits describe the same message in the same epoch second: the
+    # body hash keeps their derived identities distinct.
+    for event, body in zip(admitted, ("Corrected", "Other"), strict=True):
+        digest = hashlib.sha256(body.encode()).hexdigest()[:8]
+        assert event.event_id == (
+            f"telegram:telegram_bridge:{CHAT}:31:edit:{second}:{digest}"
+        )
+        assert event.relations[0].target_native_ref == NativeRef(
+            "telegram_bridge", str(CHAT), "31", None
+        )
+
+
+async def test_edit_gates_drop_unrepresentable_updates(bot):
+    admitted = await admit_updates(
+        bot,
+        update(33, edited=True, text=""),
+        update(34, edited=True, sender=99),
+        update(35, edited=True, chat=CHAT + 1),
+    )
+    assert admitted == []
 
 
 async def test_poll_receipts_confirm_only_admitted_prefix_and_reset_idle_offset(bot):
@@ -149,7 +252,10 @@ async def test_poll_receipts_confirm_only_admitted_prefix_and_reset_idle_offset(
         assert admitted == ["8", "8", "9"]
         requests = bot.get_updates.await_args_list
         assert [call.kwargs["offset"] for call in requests] == [None, 8, 12, None]
-        assert all(call.kwargs["allowed_updates"] == ["message"] for call in requests)
+        assert all(
+            call.kwargs["allowed_updates"] == ["message", "edited_message"]
+            for call in requests
+        )
         assert all(
             call.kwargs["request_timeout"] > call.kwargs["timeout"] for call in requests
         )
@@ -374,7 +480,7 @@ async def test_bot_api_over_http_preserves_poll_offset_and_topic(monkeypatch):
             assert admitted == ["21", "22", "22"]
             assert [poll.get("offset") for poll in poll_requests] == [None, "22", "23"]
             assert all(
-                json.loads(poll["allowed_updates"]) == ["message"]
+                json.loads(poll["allowed_updates"]) == ["message", "edited_message"]
                 for poll in poll_requests
             )
 

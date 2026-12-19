@@ -55,7 +55,13 @@ that cannot be an emoji at all (plain ASCII text such as `+1`), stays
 a readable inline `reacted ...` description; a wire-refused emoji
 fails the delivery closed instead of posting text noise.
 
-Edits, deletes, and attachments are outside this release.
+Edits arrive natively: an edited Telegram message becomes its own
+canonical edit event that references the original message, so other
+transports see the correction. Incoming edits from other transports
+render as readable `[edit of: ...]` text, because the adapter cannot
+rewrite an existing Telegram message in place.
+
+Deletes and attachments are outside this release.
 
 A message from Matrix can appear as `[MA] River: See you at six`. Add an
 `origin_label` to the source adapter to show a name like `[MA] River/Workshop:`.
