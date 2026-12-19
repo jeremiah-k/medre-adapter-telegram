@@ -21,7 +21,7 @@ from medre.core.rendering.renderer import RenderingResult
 
 from .adapter import native_reaction, native_reply_id
 from .config import SAMPLE_CHANNEL, parse_address
-from .events import fake_event
+from .events import edit_event, fake_event
 from .profile import CAPABILITIES, VERSION
 
 # One allocator per adapter ID, held at module level so a new fake
@@ -105,6 +105,20 @@ class FakeTelegramAdapter(AdapterContract):
             timestamp,
             reply=reply,
             message_id=_next_native_id(self.adapter_id),
+        )
+
+    def make_edit_event(self, *, target_native_id: str, text: str) -> CanonicalEvent:
+        """Build one edit event consistent with the shared declaration."""
+        timestamp = self.ctx.clock() if self.ctx else datetime.now(UTC)
+        return edit_event(
+            self.adapter_id,
+            chat_id=SAMPLE_CHANNEL,
+            thread_id=None,
+            message_id=target_native_id,
+            text=text,
+            edited_at=timestamp,
+            author_id="2",
+            author_name="Example sender",
         )
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:

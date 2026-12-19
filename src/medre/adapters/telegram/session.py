@@ -83,7 +83,7 @@ class TelegramSession:
         """The public identity observed during startup, never from the token."""
         return self._self_id
 
-    async def start(self, on_message: Callable[[Message], Awaitable[None]]) -> None:
+    async def start(self, on_update: Callable[[Update], Awaitable[None]]) -> None:
         async with asyncio.timeout(START_TIMEOUT):
             me = await self.bot.get_me(request_timeout=START_TIMEOUT)
             webhook = await self.bot.get_webhook_info(request_timeout=START_TIMEOUT)
@@ -93,7 +93,7 @@ class TelegramSession:
         self._self_id = me.id
         self.healthy = True
         self._worker = asyncio.create_task(
-            self._poll(on_message, initial), name="telegram-get-updates"
+            self._poll(on_update, initial), name="telegram-get-updates"
         )
 
     async def _get_updates(self, offset: int | None, *, timeout: int) -> list[Update]:
@@ -101,11 +101,13 @@ class TelegramSession:
             offset=offset,
             timeout=timeout,
             request_timeout=REQUEST_TIMEOUT,
-            allowed_updates=["message"],
+            # Messages, their edits, and user reactions are the update types
+            # the adapter decodes; everything else stays unsubscribed.
+            allowed_updates=["message", "edited_message"],
         )
 
     async def _poll(
-        self, on_message: Callable[[Message], Awaitable[None]], initial: list[Update]
+        self, on_update: Callable[[Update], Awaitable[None]], initial: list[Update]
     ) -> None:
         pending: list[Update] | None = initial
         offset: int | None = None
@@ -123,7 +125,7 @@ class TelegramSession:
                 # random update ID after Telegram resets the sequence.
                 offset = None
                 for update in sorted(updates, key=lambda item: item.update_id):
-                    await self._admit_update(update, on_message)
+                    await self._admit_update(update, on_update)
                     offset = update.update_id + 1
             except (
                 TelegramConflictError,
@@ -157,9 +159,13 @@ class TelegramSession:
                 backoff = 1.0
 
     async def _admit_update(
-        self, update: Update, on_message: Callable[[Message], Awaitable[None]]
+        self, update: Update, on_update: Callable[[Update], Awaitable[None]]
     ) -> None:
-        message = update.message
+        # Edited messages carry the same message shape and gates as fresh
+        # messages; the caller distinguishes the two by update type.
+        message = (
+            update.message if update.message is not None else update.edited_message
+        )
         if (
             message is not None
             and message.chat.type in SUPPORTED_CHATS
@@ -169,7 +175,7 @@ class TelegramSession:
             and message.from_user.id != self._self_id
             and (not message.is_topic_message or topic_id(message) is not None)
         ):
-            await on_message(message)
+            await on_update(update)
 
     async def close(self) -> None:
         try:
