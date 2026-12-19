@@ -206,8 +206,16 @@ async def test_inbound_edit_carries_distinct_edit_identity(bot):
 
 
 async def test_redelivered_edits_map_to_one_event_id(bot):
-    first = await admit_updates(bot, update(31, edited=True, text="Corrected"))
-    replay = await admit_updates(bot, update(31, edited=True, text="Corrected"))
+    # A redelivery is the same wire update, so both polls carry the edit
+    # date the sender stamped and the derived identity is equal by
+    # construction rather than by two clock reads landing in one second.
+    edited_at = int(datetime.now(UTC).timestamp())
+    first = await admit_updates(
+        bot, update(31, edited=True, text="Corrected", edited_at=edited_at)
+    )
+    replay = await admit_updates(
+        bot, update(31, edited=True, text="Corrected", edited_at=edited_at)
+    )
     assert len(first) == len(replay) == 1
     assert first[0].event_id == replay[0].event_id
 
