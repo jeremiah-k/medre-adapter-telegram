@@ -22,6 +22,7 @@ from medre.core.rendering.renderer import RenderingResult
 from .adapter import (
     TYPING_ACTION_SECONDS,
     delivery_destination,
+    delivery_reply_fallback,
     delivery_text,
     native_reaction,
     native_reply_id,
@@ -159,13 +160,15 @@ class FakeTelegramAdapter(AdapterContract):
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         if not self.ctx:
             raise AdapterPermanentError("the Telegram fake is stopped")
-        # Share the real adapter's destination, payload, and body gates so
-        # the offline lane refuses the same misrouted or malformed sends.
+        # Share the real adapter's destination, payload, body, and reply
+        # budget gates so the offline lane refuses the same misrouted or
+        # malformed sends.
         chat, topic = delivery_destination(result, self.chat_allowlist)
         reaction = native_reaction(result.payload)
         if reaction is None:
-            native_reply_id(result.payload)
-            delivery_text(result)
+            delivery_reply_fallback(
+                result, native_reply_id(result.payload), delivery_text(result)
+            )
             return AdapterHandoffResult(
                 native_message_id=_next_native_id(self.adapter_id),
                 native_channel_id=str(chat),

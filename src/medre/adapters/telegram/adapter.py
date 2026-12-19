@@ -148,6 +148,27 @@ def delivery_text(result: RenderingResult) -> str:
     return text
 
 
+def delivery_reply_fallback(
+    result: RenderingResult, reply_message_id: int | None, text: str
+) -> str | None:
+    """Read the reply fallback the wire call would carry, fail closed.
+
+    The real adapter and the fake share this gate: a rendered reply pair's
+    fallback text combined with the body through ``REPLY_FALLBACK_TEMPLATE``
+    must fit within ``CAPABILITIES.max_text_chars``. An over-budget combined
+    message is a permanent payload error, never a silent truncation.
+    """
+    fallback = result.payload.get("reply_fallback_text")
+    if reply_message_id is None or not isinstance(fallback, str):
+        return None
+    limit = CAPABILITIES.max_text_chars
+    if limit and len(REPLY_FALLBACK_TEMPLATE.format(quote=fallback, text=text)) > limit:
+        raise AdapterPermanentError(
+            "Telegram reply fallback and text exceed the message budget"
+        )
+    return fallback
+
+
 if TYPE_CHECKING:
     from aiogram.types import Message, MessageReactionUpdated, Update
     from medre.core.contracts.typing import TypingUpdate
@@ -430,23 +451,9 @@ class TelegramAdapter(AdapterContract):
         if reaction is None:
             reply_message_id = native_reply_id(result.payload)
             text = delivery_text(result)
-            reply_fallback_text = result.payload.get("reply_fallback_text")
-            if reply_message_id is not None and isinstance(reply_fallback_text, str):
-                limit = CAPABILITIES.max_text_chars
-                if (
-                    limit
-                    and len(
-                        REPLY_FALLBACK_TEMPLATE.format(
-                            quote=reply_fallback_text, text=text
-                        )
-                    )
-                    > limit
-                ):
-                    raise AdapterPermanentError(
-                        "Telegram reply fallback and text exceed the message budget"
-                    )
-            else:
-                reply_fallback_text = None
+            reply_fallback_text = delivery_reply_fallback(
+                result, reply_message_id, text
+            )
         else:
             reply_message_id = None
         if self._session is None or not self._accepting:

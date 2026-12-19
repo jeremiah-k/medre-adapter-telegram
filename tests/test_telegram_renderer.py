@@ -670,6 +670,29 @@ async def test_fake_deliver_refuses_an_empty_or_oversized_body():
         await fake.stop()
 
 
+async def test_fake_deliver_refuses_an_over_budget_reply_fallback():
+    # The combined reply fallback message the wire call would carry must fit
+    # the same 4096-character budget the real adapter enforces.
+    fake = await started_fake()
+    try:
+        with pytest.raises(AdapterPermanentError, match="reply"):
+            await fake.deliver(
+                RenderingResult(
+                    "src",
+                    "tg-fake",
+                    SAMPLE_CHANNEL,
+                    {
+                        "text": "hi",
+                        "reply_native_ref": REPLY_ID,
+                        "reply_fallback_text": "x" * 5000,
+                    },
+                )
+            )
+        assert fake.sent_reactions == []
+    finally:
+        await fake.stop()
+
+
 async def test_fake_deliver_splits_topic_addresses_like_the_real_adapter():
     fake = await started_fake((SAMPLE_CHANNEL, f"{SAMPLE_CHANNEL}/7"))
     try:
