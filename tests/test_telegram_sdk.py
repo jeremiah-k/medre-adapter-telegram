@@ -1022,6 +1022,166 @@ async def test_bot_api_wire_carries_reply_parameters(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Native reaction payload contract and send path
+# ---------------------------------------------------------------------------
+
+
+def reaction_result(payload):
+    return RenderingResult("source", "telegram_bridge", ADDRESS, payload)
+
+
+async def test_deliver_rejects_malformed_reaction_payloads(bot):
+    adapter = start_reply_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        for payload in (
+            {"reaction_native_ref": "77"},
+            {"reaction_emoji": "👍"},
+            {"text": "hi", "reaction_native_ref": "77", "reaction_emoji": "👍"},
+            {"reaction_native_ref": "not-a-message-id", "reaction_emoji": "👍"},
+            {"reaction_native_ref": "077", "reaction_emoji": "👍"},
+            {"reaction_native_ref": "0", "reaction_emoji": "👍"},
+            {"reaction_native_ref": 77, "reaction_emoji": "👍"},
+            {"reaction_native_ref": "77", "reaction_emoji": 77},
+            {"reaction_native_ref": "77", "reaction_emoji": ""},
+            {"reaction_native_ref": "77", "reaction_emoji": "👍\x07"},
+        ):
+            with pytest.raises(AdapterPermanentError, match="reaction"):
+                await adapter.deliver(reaction_result(payload))
+        with pytest.raises(AdapterPermanentError, match="unexpected"):
+            await adapter.deliver(
+                reaction_result({"text": "hi", "bogus": True, "reaction_emoji": "👍"})
+            )
+        bot.send_message.assert_not_called()
+        bot.set_message_reaction.assert_not_called()
+    finally:
+        await adapter.stop()
+
+
+async def test_deliver_sets_the_bound_reaction(bot):
+    from aiogram.types import ReactionTypeEmoji
+
+    adapter = start_reply_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        handoff = await adapter.deliver(
+            reaction_result({"reaction_native_ref": "77", "reaction_emoji": "👍"})
+        )
+        call = bot.set_message_reaction.await_args
+        assert call.args == (CHAT, 77)
+        assert call.kwargs["reaction"] == [ReactionTypeEmoji(emoji="👍")]
+        assert handoff.native_message_id is None
+        assert handoff.native_channel_id == str(CHAT)
+        assert handoff.native_thread_id is None
+        assert handoff.confirmation_level == "remote_service"
+        assert handoff.metadata == {"telegram": {"reaction_applied": True}}
+    finally:
+        await adapter.stop()
+
+
+async def test_reaction_refusal_is_terminal_without_text_noise(bot):
+    from aiogram.exceptions import TelegramBadRequest
+
+    bot.set_message_reaction.side_effect = TelegramBadRequest(
+        method=None, message="Bad Request: REACTION_EMOJI_INVALID"
+    )
+    adapter = start_reply_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        with pytest.raises(AdapterPermanentError, match="rejected the reaction"):
+            await adapter.deliver(
+                reaction_result({"reaction_native_ref": "77", "reaction_emoji": "🙅"})
+            )
+        bot.send_message.assert_not_called()
+    finally:
+        await adapter.stop()
+
+
+async def test_reaction_crosses_the_bot_api_wire(monkeypatch):
+    import json
+
+    from aiogram import Bot
+    from aiogram.client.session.aiohttp import AiohttpSession
+    from aiogram.client.telegram import TelegramAPIServer
+    from aiohttp import web
+
+    from medre.adapters.telegram import session
+
+    reaction_requests = []
+    close_poll = asyncio.Event()
+
+    async def endpoint(request):
+        method = request.match_info["method"].lower()
+        data = await request.post()
+        if method == "getme":
+            result = {
+                "id": 99,
+                "is_bot": True,
+                "first_name": "Fixture",
+                "can_join_groups": True,
+                "can_read_all_group_messages": True,
+                "supports_guest_queries": False,
+                "supports_inline_queries": False,
+                "needs_inline_query_location": False,
+                "can_connect_to_business": False,
+                "has_main_web_app": False,
+                "has_topics_enabled": False,
+                "allows_users_to_create_topics": False,
+                "has_topic_sidebar": False,
+                "can_manage_bots": False,
+                "supports_join_request_queries": False,
+            }
+        elif method == "getwebhookinfo":
+            result = {
+                "url": "",
+                "has_custom_certificate": False,
+                "pending_update_count": 0,
+            }
+        elif method == "getupdates":
+            if data.get("offset") is None:
+                result = []
+            else:
+                await close_poll.wait()
+                result = []
+        elif method == "setmessagereaction":
+            reaction_requests.append(dict(data))
+            result = True
+        else:
+            raise web.HTTPNotFound()
+        return web.json_response({"ok": True, "result": result})
+
+    server = web.Application()
+    server.router.add_post("/bot{token}/{method}", endpoint)
+    runner = web.AppRunner(server, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        api = TelegramAPIServer.from_base(f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(
+            session, "Bot", lambda token: Bot(token, session=AiohttpSession(api=api))
+        )
+        adapter = TelegramAdapter(
+            TelegramConfig("telegram_bridge", (ADDRESS,), "99:loopback-fixture")
+        )
+        await adapter.start(context(admit_inbound=AsyncMock()))
+        try:
+            await adapter.deliver(
+                reaction_result({"reaction_native_ref": "77", "reaction_emoji": "👍"})
+            )
+            assert reaction_requests[0]["chat_id"] == str(CHAT)
+            assert reaction_requests[0]["message_id"] == "77"
+            assert json.loads(reaction_requests[0]["reaction"]) == [
+                {"type": "emoji", "emoji": "👍"}
+            ]
+        finally:
+            close_poll.set()
+            await adapter.stop()
+    finally:
+        await runner.cleanup()
+
+
+# ---------------------------------------------------------------------------
 # Transient typing port
 # ---------------------------------------------------------------------------
 
