@@ -12,4 +12,5 @@ CAPABILITIES = AdapterCapabilities(
     deletes="unsupported",
     topic_rooms=True,
     max_text_chars=4_096,
+    typing=True,
 )

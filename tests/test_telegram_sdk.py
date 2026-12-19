@@ -11,6 +11,7 @@ from medre.core.contracts import (
     AdapterSendError,
     DuplicateEventError,
 )
+from medre.core.contracts.typing import TypingTarget, TypingUpdate
 from medre.core.events.canonical import NativeRef
 from medre.core.ingress.types import AdmissionResult
 from medre.core.rendering.renderer import RenderingResult
@@ -34,6 +35,8 @@ def bot(monkeypatch):
         get_webhook_info=AsyncMock(return_value=SimpleNamespace(url="")),
         get_updates=AsyncMock(side_effect=lambda **_: None),
         send_message=AsyncMock(),
+        send_chat_action=AsyncMock(),
+        set_message_reaction=AsyncMock(),
         session=SimpleNamespace(close=AsyncMock()),
     )
     monkeypatch.setattr(session, "Bot", lambda _token: fake)
@@ -1011,6 +1014,192 @@ async def test_bot_api_wire_carries_reply_parameters(monkeypatch):
                 "message_id": 77,
             }
             assert send_requests[0]["message_thread_id"] == str(TOPIC)
+        finally:
+            close_poll.set()
+            await adapter.stop()
+    finally:
+        await runner.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Transient typing port
+# ---------------------------------------------------------------------------
+
+
+def start_typing_adapter(bot):
+    async def poll(*, timeout, **_):
+        if timeout == 1:
+            return []
+        await asyncio.Event().wait()
+
+    bot.get_updates.side_effect = poll
+    return TelegramAdapter(
+        TelegramConfig("telegram_bridge", (ADDRESS, PLAIN), "fixture")
+    )
+
+
+async def test_send_typing_ports_the_target_to_a_chat_action(bot):
+    adapter = start_typing_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        await adapter.send_typing(
+            TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+        )
+        call = bot.send_chat_action.await_args
+        assert call.args == (CHAT, "typing")
+        assert call.kwargs["message_thread_id"] == TOPIC
+        await adapter.send_typing(
+            TypingUpdate(TypingTarget("telegram_bridge", PLAIN), 30.0)
+        )
+        assert (
+            bot.send_chat_action.await_args_list[-1].kwargs["message_thread_id"] is None
+        )
+        # A zero timeout is a clear; Telegram has no explicit stop for the
+        # indicator, so the adapter makes no network call at all.
+        await adapter.send_typing(
+            TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 0.0)
+        )
+        assert bot.send_chat_action.await_count == 2
+    finally:
+        await adapter.stop()
+
+
+async def test_send_typing_refuses_mismatched_or_unavailable_sessions(bot):
+    adapter = TelegramAdapter(
+        TelegramConfig("telegram_bridge", (ADDRESS,), "example-secret")
+    )
+    with pytest.raises(AdapterSendError, match="unavailable"):
+        await adapter.send_typing(
+            TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+        )
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        with pytest.raises(AdapterSendError, match="unavailable"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("other-bridge", ADDRESS), 30.0)
+            )
+        with pytest.raises(AdapterPermanentError, match="allowed chat or topic"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("telegram_bridge", str(CHAT + 1)), 30.0)
+            )
+        bot.send_chat_action.assert_not_called()
+    finally:
+        await adapter.stop()
+
+
+async def test_send_typing_maps_sdk_failures_without_leaking_secrets(bot):
+    from aiogram.exceptions import (
+        TelegramBadRequest,
+        TelegramForbiddenError,
+        TelegramRetryAfter,
+    )
+    from aiogram.methods import SendChatAction
+
+    adapter = start_typing_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        bot.send_chat_action.side_effect = TelegramRetryAfter(
+            SendChatAction(chat_id=CHAT, action="typing"), "example-secret", 7
+        )
+        with pytest.raises(AdapterSendError) as limited:
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+            )
+        assert limited.value.retry_after_seconds == 7
+        assert "example-secret" not in str(limited.value)
+
+        bot.send_chat_action.side_effect = TelegramForbiddenError(
+            SendChatAction(chat_id=CHAT, action="typing"), "example-secret"
+        )
+        with pytest.raises(AdapterPermanentError, match="typing indicator"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+            )
+        assert "example-secret" not in str(limited.value)
+        bot.send_chat_action.side_effect = TelegramBadRequest(
+            SendChatAction(chat_id=CHAT, action="typing"), "chat not found"
+        )
+        with pytest.raises(AdapterPermanentError, match="typing indicator"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+            )
+    finally:
+        await adapter.stop()
+
+
+async def test_typing_action_crosses_the_bot_api_wire(monkeypatch):
+    from aiogram import Bot
+    from aiogram.client.session.aiohttp import AiohttpSession
+    from aiogram.client.telegram import TelegramAPIServer
+    from aiohttp import web
+
+    from medre.adapters.telegram import session
+
+    action_requests = []
+    close_poll = asyncio.Event()
+
+    async def endpoint(request):
+        method = request.match_info["method"].lower()
+        data = await request.post()
+        if method == "getme":
+            result = {
+                "id": 99,
+                "is_bot": True,
+                "first_name": "Fixture",
+                "can_join_groups": True,
+                "can_read_all_group_messages": True,
+                "supports_guest_queries": False,
+                "supports_inline_queries": False,
+                "needs_inline_query_location": False,
+                "can_connect_to_business": False,
+                "has_main_web_app": False,
+                "has_topics_enabled": False,
+                "allows_users_to_create_topics": False,
+                "has_topic_sidebar": False,
+                "can_manage_bots": False,
+                "supports_join_request_queries": False,
+            }
+        elif method == "getwebhookinfo":
+            result = {
+                "url": "",
+                "has_custom_certificate": False,
+                "pending_update_count": 0,
+            }
+        elif method == "getupdates":
+            if data.get("offset") is None:
+                result = []
+            else:
+                await close_poll.wait()
+                result = []
+        elif method == "sendchataction":
+            action_requests.append(dict(data))
+            result = True
+        else:
+            raise web.HTTPNotFound()
+        return web.json_response({"ok": True, "result": result})
+
+    server = web.Application()
+    server.router.add_post("/bot{token}/{method}", endpoint)
+    runner = web.AppRunner(server, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        api = TelegramAPIServer.from_base(f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(
+            session, "Bot", lambda token: Bot(token, session=AiohttpSession(api=api))
+        )
+        adapter = TelegramAdapter(
+            TelegramConfig("telegram_bridge", (ADDRESS,), "99:loopback-fixture")
+        )
+        await adapter.start(context(admit_inbound=AsyncMock()))
+        try:
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+            )
+            assert action_requests[0]["chat_id"] == str(CHAT)
+            assert action_requests[0]["action"] == "typing"
+            assert action_requests[0]["message_thread_id"] == str(TOPIC)
         finally:
             close_poll.set()
             await adapter.stop()
