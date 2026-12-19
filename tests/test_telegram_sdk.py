@@ -657,7 +657,9 @@ async def test_empty_budgeted_quote_still_keeps_the_degraded_marker(bot):
         await adapter.stop()
 
 
-async def test_deleted_plain_supergroup_target_delivers_on_the_flag(monkeypatch):
+async def test_deleted_plain_supergroup_target_refuses_then_degrades_inline(
+    monkeypatch,
+):
     import json
 
     from aiogram import Bot
@@ -771,16 +773,19 @@ async def test_deleted_plain_supergroup_target_delivers_on_the_flag(monkeypatch)
                 )
             )
             assert handoff.native_message_id == "88"
-            # The flag alone carries the deleted target: one request, one
-            # delivered message, no observed degradation.
-            assert len(send_requests) == 2
+            # The plain scope refuses a deleted target exactly as a topic
+            # does: one refused reply, one standalone re-send carrying the
+            # inline fallback, and the handoff records the degradation.
+            assert len(send_requests) == 3
             assert json.loads(send_requests[1]["reply_parameters"]) == {
                 "chat_id": CHAT,
                 "message_id": 77,
-                "allow_sending_without_reply": True,
+                "allow_sending_without_reply": False,
             }
             assert "message_thread_id" not in send_requests[1]
-            assert handoff.metadata == {}
+            assert send_requests[2]["text"] == "[replying to: Deleted topic] Fixture"
+            assert "reply_parameters" not in send_requests[2]
+            assert handoff.metadata == {"telegram": {"reply_degraded": True}}
             assert deliveries == [77, 88]
         finally:
             close_poll.set()

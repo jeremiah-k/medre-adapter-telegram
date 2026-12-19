@@ -190,21 +190,23 @@ class TelegramSession:
         both the chat and the message ID while ``message_thread_id`` keeps
         the topic scope of the outgoing message itself.
 
-        Ordinary chats send with ``allow_sending_without_reply`` so a
-        deleted target still delivers the message as a standalone post.
-        The forum-topic API treats that flag as always false, so the one
-        definitive reply-target-missing refusal is re-sent once without
+        Every scope sends without ``allow_sending_without_reply``: a
+        deleted target must refuse rather than deliver silently, so the
+        reply context is never lost without a record. The one definitive
+        reply-target-missing refusal is re-sent once without
         ``reply_parameters``, prefixing the carried budgeted
         ``reply_fallback_text`` in the renderer's inline
         ``[replying to: ...]`` shape so the delivered text keeps the
         reply context; any other refusal stays terminal, and the
-        outcome marks the re-send as ``reply_degraded``.
+        outcome marks the re-send as ``reply_degraded``. The
+        forum-topic API treats the flag as always false, so topics and
+        ordinary chats take the same path.
         """
         reply_parameters = (
             ReplyParameters(
                 chat_id=chat,
                 message_id=reply_message_id,
-                allow_sending_without_reply=True if topic is None else None,
+                allow_sending_without_reply=False if topic is None else None,
             )
             if reply_message_id is not None
             else None
@@ -218,10 +220,10 @@ class TelegramSession:
                     if reply_parameters is None or REPLY_TARGET_MISSING not in str(exc):
                         raise
                     reply_degraded = True
-                    # The forum-topic API ignores the flag and refused the
-                    # deleted target; deliver the message standalone once,
-                    # inlining the budgeted reply fallback so the delivered
-                    # text keeps the reply context.
+                    # The deleted target refused the reply; deliver the
+                    # message standalone once, inlining the budgeted reply
+                    # fallback so the delivered text keeps the reply
+                    # context.
                     degraded_text = (
                         REPLY_FALLBACK_TEMPLATE.format(
                             quote=reply_fallback_text, text=text
