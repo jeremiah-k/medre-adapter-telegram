@@ -17,7 +17,13 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramUnauthorizedError,
 )
-from aiogram.types import LinkPreviewOptions, Message, ReplyParameters, Update
+from aiogram.types import (
+    LinkPreviewOptions,
+    Message,
+    ReactionTypeEmoji,
+    ReplyParameters,
+    Update,
+)
 from aiogram.utils.token import TokenValidationError
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
@@ -258,6 +264,44 @@ class TelegramSession:
                 "Telegram send acceptance is unknown; inspect the chat before replay"
             ) from None
         return SendOutcome(message, reply_degraded)
+
+    async def set_reaction(self, chat: int, message_id: int, emoji: str) -> None:
+        """Set the relay account's single emoji reaction on one message.
+
+        Bots carry at most one reaction per message, so the canonical key is
+        the entire desired state and any prior relay reaction on the target is
+        replaced. The call is idempotent for the same key, which keeps a
+        cancelled attempt safe to replay. Telegram validates the emoji against
+        the chat's dynamic allowed-reaction list; every refusal stays terminal
+        with sanitized text — a refused reaction never degrades into posted
+        text noise.
+        """
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await self.bot.set_message_reaction(
+                    chat,
+                    message_id,
+                    reaction=[ReactionTypeEmoji(emoji=emoji)],
+                    request_timeout=SEND_TIMEOUT,
+                )
+        except TelegramRetryAfter as exc:
+            raise AdapterSendError(
+                "Telegram requested a retry delay", retry_after_seconds=exc.retry_after
+            ) from None
+        except (
+            TelegramBadRequest,
+            TelegramForbiddenError,
+            TelegramNotFound,
+            TelegramUnauthorizedError,
+        ):
+            raise AdapterPermanentError(
+                "Telegram rejected the reaction; check bot access, the target "
+                "message, and the chat's allowed reactions"
+            ) from None
+        except Exception:
+            raise AdapterPermanentError(
+                "Telegram reaction acceptance is unknown"
+            ) from None
 
     async def send_typing(self, chat: int, topic: int | None) -> None:
         """Show the transient composing indicator as one chat action.

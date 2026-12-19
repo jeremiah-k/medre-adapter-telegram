@@ -24,11 +24,58 @@ from .config import (
     TelegramConfig,
     parse_address,
     parse_message_id,
+    parse_reaction_emoji,
 )
 from .events import message_event
 from .profile import CAPABILITIES, VERSION
 
 _REPLY_PAYLOAD_KEYS = frozenset({"text", "reply_native_ref", "reply_fallback_text"})
+_REACTION_PAYLOAD_KEYS = frozenset({"reaction_native_ref", "reaction_emoji"})
+
+
+def native_reaction(payload: Mapping[str, object]) -> tuple[int, str] | None:
+    """Read one native reaction target and emoji from a payload, fail closed.
+
+    The real adapter and the fake share this gate. A reaction payload is
+    exactly ``reaction_native_ref`` plus ``reaction_emoji`` and never carries
+    message text: a canonical reaction event has no body, so the reaction is
+    the whole artifact. Any foreign key, partial pair, mixed text-plus-reaction
+    payload, malformed native ID, or non-representable emoji key is a
+    permanent payload error, never a silent degradation.
+    """
+    foreign = payload.keys() - (_REPLY_PAYLOAD_KEYS | _REACTION_PAYLOAD_KEYS)
+    if foreign:
+        raise AdapterPermanentError(
+            f"Telegram payload carries unexpected keys: {', '.join(sorted(foreign))}"
+        )
+    if not payload.keys() & _REACTION_PAYLOAD_KEYS:
+        return None
+    if payload.keys() != _REACTION_PAYLOAD_KEYS:
+        raise AdapterPermanentError(
+            "Telegram reaction payload requires exactly the reaction_native_ref "
+            "and reaction_emoji pair with no message text"
+        )
+    native_ref = payload["reaction_native_ref"]
+    emoji = payload["reaction_emoji"]
+    if not isinstance(native_ref, str) or not isinstance(emoji, str):
+        raise AdapterPermanentError(
+            "Telegram reaction payload requires the string reaction_native_ref "
+            "and reaction_emoji pair"
+        )
+    try:
+        reaction_message_id = parse_message_id(native_ref)
+    except ValueError:
+        raise AdapterPermanentError(
+            "Telegram reaction_native_ref must be a positive decimal Telegram message ID"
+        ) from None
+    try:
+        parse_reaction_emoji(emoji)
+    except ValueError:
+        raise AdapterPermanentError(
+            "Telegram reaction_emoji must be a bounded emoji key without "
+            "control characters"
+        ) from None
+    return reaction_message_id, emoji
 
 
 def native_reply_id(payload: Mapping[str, object]) -> int | None:
@@ -235,33 +282,55 @@ class TelegramAdapter(AdapterContract):
                 "Telegram destination must be an allowed chat or topic"
             )
         chat, topic = parse_address(result.target_channel)
-        reply_message_id = native_reply_id(result.payload)
-        text = result.payload.get("text")
-        limit = CAPABILITIES.max_text_chars
-        if (
-            not isinstance(text, str)
-            or not text.strip()
-            or (limit and len(text) > limit)
-        ):
-            raise AdapterPermanentError(
-                "Telegram requires one nonempty text message of at most 4096 characters"
-            )
-        reply_fallback_text = result.payload.get("reply_fallback_text")
-        if reply_message_id is not None and isinstance(reply_fallback_text, str):
+        reaction = native_reaction(result.payload)
+        reply_fallback_text = None
+        text = None
+        if reaction is None:
+            reply_message_id = native_reply_id(result.payload)
+            text = result.payload.get("text")
+            limit = CAPABILITIES.max_text_chars
             if (
-                limit
-                and len(
-                    REPLY_FALLBACK_TEMPLATE.format(quote=reply_fallback_text, text=text)
-                )
-                > limit
+                not isinstance(text, str)
+                or not text.strip()
+                or (limit and len(text) > limit)
             ):
                 raise AdapterPermanentError(
-                    "Telegram reply fallback and text exceed the message budget"
+                    "Telegram requires one nonempty text message of at most 4096 characters"
                 )
+            reply_fallback_text = result.payload.get("reply_fallback_text")
+            if reply_message_id is not None and isinstance(reply_fallback_text, str):
+                if (
+                    limit
+                    and len(
+                        REPLY_FALLBACK_TEMPLATE.format(
+                            quote=reply_fallback_text, text=text
+                        )
+                    )
+                    > limit
+                ):
+                    raise AdapterPermanentError(
+                        "Telegram reply fallback and text exceed the message budget"
+                    )
+            else:
+                reply_fallback_text = None
         else:
-            reply_fallback_text = None
+            reply_message_id = None
         if self._session is None or not self._accepting:
             raise AdapterSendError("Telegram session is unavailable")
+        if reaction is not None:
+            # The reaction replaces the relay account's single reaction on the
+            # target message and is idempotent for the same key, so a cancelled
+            # attempt is safe to replay without an uncertainty checkpoint. The
+            # artifact creates no new native message identity, so the handoff
+            # claims the chat scope only.
+            reaction_message_id, emoji = reaction
+            await self._session.set_reaction(chat, reaction_message_id, emoji)
+            return AdapterHandoffResult(
+                native_channel_id=str(chat),
+                native_thread_id=None,
+                confirmation_level="remote_service",
+                metadata={"telegram": {"reaction_applied": True}},
+            )
         provenance = result.attempt_provenance
         ctx = self.ctx
         sink = ctx.report_delivery_feedback if ctx is not None else None

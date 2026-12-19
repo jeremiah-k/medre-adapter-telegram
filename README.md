@@ -48,7 +48,14 @@ adapter shows the native composing indicator with one `typing` chat
 action. Clearing the lease makes no call: Telegram's indicator expires
 on its own after a few seconds.
 
-Reactions, edits, deletes, and attachments are outside this release.
+Reactions are delivered natively when core binds the destination
+message: the relay account sets the bound emoji as its single reaction
+on that message. A reaction without a bound target, or a canonical key
+that cannot be an emoji at all (plain ASCII text such as `+1`), stays
+a readable inline `reacted ...` description; a wire-refused emoji
+fails the delivery closed instead of posting text noise.
+
+Edits, deletes, and attachments are outside this release.
 
 A message from Matrix can appear as `[MA] River: See you at six`. Add an
 `origin_label` to the source adapter to show a name like `[MA] River/Workshop:`.
