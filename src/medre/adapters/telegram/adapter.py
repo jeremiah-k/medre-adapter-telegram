@@ -110,6 +110,40 @@ def native_reply_id(payload: Mapping[str, object]) -> int | None:
         ) from None
 
 
+def delivery_destination(
+    result: RenderingResult, chat_allowlist: tuple[str, ...]
+) -> tuple[int, int | None]:
+    """Resolve one rendered delivery target against the configured scope.
+
+    The real adapter and the fake share this gate: the exact target address
+    must be a configured chat or topic, like the adapter-start address
+    checks. An unconfigured or absent destination is a permanent routing
+    error, never a silently misrouted send.
+    """
+    if result.target_channel not in chat_allowlist:
+        raise AdapterPermanentError(
+            "Telegram destination must be an allowed chat or topic"
+        )
+    return parse_address(result.target_channel)
+
+
+def delivery_text(result: RenderingResult) -> str:
+    """Read the one message body the wire call would carry, fail closed.
+
+    The real adapter and the fake share this gate: a text delivery is
+    exactly one nonempty body of at most ``CAPABILITIES.max_text_chars``
+    characters. An empty, whitespace, or oversized body is a permanent
+    rendering error, never a silent truncation.
+    """
+    text = result.payload.get("text")
+    limit = CAPABILITIES.max_text_chars
+    if not isinstance(text, str) or not text.strip() or (limit and len(text) > limit):
+        raise AdapterPermanentError(
+            "Telegram requires one nonempty text message of at most 4096 characters"
+        )
+    return text
+
+
 if TYPE_CHECKING:
     from aiogram.types import Message, MessageReactionUpdated, Update
     from medre.core.contracts.typing import TypingUpdate
@@ -378,28 +412,16 @@ class TelegramAdapter(AdapterContract):
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         from .session import topic_id
 
-        if result.target_channel not in self._config.chat_allowlist:
-            raise AdapterPermanentError(
-                "Telegram destination must be an allowed chat or topic"
-            )
-        chat, topic = parse_address(result.target_channel)
+        chat, topic = delivery_destination(result, self._config.chat_allowlist)
         reaction = native_reaction(result.payload)
         reply_fallback_text = None
         text = None
         if reaction is None:
             reply_message_id = native_reply_id(result.payload)
-            text = result.payload.get("text")
-            limit = CAPABILITIES.max_text_chars
-            if (
-                not isinstance(text, str)
-                or not text.strip()
-                or (limit and len(text) > limit)
-            ):
-                raise AdapterPermanentError(
-                    "Telegram requires one nonempty text message of at most 4096 characters"
-                )
+            text = delivery_text(result)
             reply_fallback_text = result.payload.get("reply_fallback_text")
             if reply_message_id is not None and isinstance(reply_fallback_text, str):
+                limit = CAPABILITIES.max_text_chars
                 if (
                     limit
                     and len(

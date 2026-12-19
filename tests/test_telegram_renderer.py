@@ -507,8 +507,8 @@ async def test_unrepresented_relations_still_report_their_fallback(renderer):
 # ---------------------------------------------------------------------------
 
 
-async def started_fake():
-    fake = FakeTelegramAdapter("tg-fake")
+async def started_fake(chat_allowlist: tuple[str, ...] = (SAMPLE_CHANNEL,)):
+    fake = FakeTelegramAdapter("tg-fake", chat_allowlist=chat_allowlist)
     ctx = AdapterContext(
         adapter_id="tg-fake",
         publish_inbound=AsyncMock(),
@@ -587,7 +587,7 @@ async def test_fake_deliver_records_and_accepts_native_reaction_payloads():
         )
         assert handoff.native_message_id is None
         assert handoff.metadata == {"telegram": {"reaction_applied": True}}
-        assert fake.sent_reactions == [(int(SAMPLE_CHANNEL), None, 77, "👍")]
+        assert fake.sent_reactions == [(int(SAMPLE_CHANNEL), 77, "👍")]
     finally:
         await fake.stop()
 
@@ -618,8 +618,38 @@ async def test_fake_deliver_shares_the_real_payload_contract():
         await fake.stop()
 
 
-async def test_fake_deliver_splits_topic_addresses_like_the_real_adapter():
+async def test_fake_deliver_refuses_an_unconfigured_destination():
     fake = await started_fake()
+    try:
+        with pytest.raises(AdapterPermanentError, match="allowed chat or topic"):
+            await fake.deliver(
+                RenderingResult("src", "tg-fake", "-1001234567899", {"text": "hi"})
+            )
+        with pytest.raises(AdapterPermanentError, match="allowed chat or topic"):
+            await fake.deliver(RenderingResult("src", "tg-fake", None, {"text": "hi"}))
+        assert fake.sent_reactions == []
+    finally:
+        await fake.stop()
+
+
+async def test_fake_deliver_refuses_an_empty_or_oversized_body():
+    fake = await started_fake()
+    try:
+        with pytest.raises(AdapterPermanentError, match="nonempty"):
+            await fake.deliver(
+                RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "  "})
+            )
+        with pytest.raises(AdapterPermanentError, match="4096"):
+            await fake.deliver(
+                RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "x" * 4097})
+            )
+        assert fake.sent_reactions == []
+    finally:
+        await fake.stop()
+
+
+async def test_fake_deliver_splits_topic_addresses_like_the_real_adapter():
+    fake = await started_fake((SAMPLE_CHANNEL, f"{SAMPLE_CHANNEL}/7"))
     try:
         handoff = await fake.deliver(
             RenderingResult("src", "tg-fake", f"{SAMPLE_CHANNEL}/7", {"text": "hi"})

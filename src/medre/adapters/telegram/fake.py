@@ -19,7 +19,12 @@ from medre.core.events.canonical import CanonicalEvent, NativeRef
 from medre.core.events.kinds import EventKind
 from medre.core.rendering.renderer import RenderingResult
 
-from .adapter import native_reaction, native_reply_id
+from .adapter import (
+    delivery_destination,
+    delivery_text,
+    native_reaction,
+    native_reply_id,
+)
 from .config import SAMPLE_CHANNEL, parse_address
 from .events import edit_event, fake_event, reaction_event
 from .profile import CAPABILITIES, VERSION
@@ -44,15 +49,19 @@ class FakeTelegramAdapter(AdapterContract):
     platform = "telegram"
     role = AdapterRole.PRESENTATION
 
-    def __init__(self, adapter_id: str) -> None:
+    def __init__(
+        self, adapter_id: str, chat_allowlist: tuple[str, ...] = (SAMPLE_CHANNEL,)
+    ) -> None:
         super().__init__()
         self.adapter_id = adapter_id
         self._capabilities = CAPABILITIES
+        self.chat_allowlist = chat_allowlist
         self.ctx: AdapterContext | None = None
         # One entry per delivered typing indicator: (chat, topic or None).
         self.sent_typing: list[tuple[int, int | None]] = []
-        # One entry per delivered reaction: (chat, topic, message id, emoji).
-        self.sent_reactions: list[tuple[int, int | None, int, str]] = []
+        # One entry per delivered reaction, exactly the set_reaction wire
+        # arguments: (chat, message id, emoji).
+        self.sent_reactions: list[tuple[int, int, str]] = []
 
     async def send_typing(self, update: TypingUpdate) -> None:
         """Record the native chat action the real adapter would send."""
@@ -139,24 +148,24 @@ class FakeTelegramAdapter(AdapterContract):
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         if not self.ctx:
             raise AdapterPermanentError("the Telegram fake is stopped")
-        # Share the real adapter's payload gates so both refuse the same
-        # malformed reply and reaction payloads.
+        # Share the real adapter's destination, payload, and body gates so
+        # the offline lane refuses the same misrouted or malformed sends.
+        chat, topic = delivery_destination(result, self.chat_allowlist)
         reaction = native_reaction(result.payload)
         if reaction is None:
             native_reply_id(result.payload)
-        chat, topic = parse_address(result.target_channel or SAMPLE_CHANNEL)
-        if reaction is not None:
-            reaction_message_id, emoji = reaction
-            self.sent_reactions.append((chat, topic, reaction_message_id, emoji))
+            delivery_text(result)
             return AdapterHandoffResult(
+                native_message_id=_next_native_id(self.adapter_id),
                 native_channel_id=str(chat),
-                native_thread_id=None,
+                native_thread_id=str(topic) if topic is not None else None,
                 confirmation_level="remote_service",
-                metadata={"telegram": {"reaction_applied": True}},
             )
+        reaction_message_id, emoji = reaction
+        self.sent_reactions.append((chat, reaction_message_id, emoji))
         return AdapterHandoffResult(
-            native_message_id=_next_native_id(self.adapter_id),
             native_channel_id=str(chat),
-            native_thread_id=str(topic) if topic is not None else None,
+            native_thread_id=None,
             confirmation_level="remote_service",
+            metadata={"telegram": {"reaction_applied": True}},
         )
