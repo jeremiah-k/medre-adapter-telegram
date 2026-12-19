@@ -1,4 +1,4 @@
-"""Cross-transport sender attribution in the Telegram renderer.
+"""Cross-transport sender attribution and native replies in the Telegram renderer.
 
 The default (unset) ``relay_prefix`` composes
 ``[{origin_code}] {sender}/{origin_label}: `` from projected source data,
@@ -7,15 +7,24 @@ origin code names the ORIGIN transport. Same-transport and unknown-origin
 sources render the untagged sender; an explicit empty ``relay_prefix``
 disables attribution; any other string is a strict custom template. The
 Telegram character budget bounds prefix plus text, never the prefix alone.
+
+A destination-bound reply relation renders as a native Telegram reply
+pair (``reply_native_ref`` plus a budget-checked ``reply_fallback_text``)
+without duplicating the inline reply prose; unresolved or wrong-scope
+replies keep the readable inline fallback.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from medre.core.contracts import AdapterContext, AdapterPermanentError
 from medre.core.events import (
     CanonicalEvent,
     EventKind,
@@ -23,10 +32,17 @@ from medre.core.events import (
     EventRelation,
     NativeMetadata,
 )
-from medre.core.rendering.renderer import RenderingContext
+from medre.core.events.canonical import NativeRef, RelationTargetFact
+from medre.core.rendering.renderer import RenderingContext, RenderingResult
 from msgspec.structs import replace as replace_event
 
-from medre.adapters.telegram.config import SAMPLE_CHANNEL, TelegramConfig
+from medre.adapters.telegram.config import (
+    REPLY_FALLBACK_TEMPLATE,
+    SAMPLE_CHANNEL,
+    TelegramConfig,
+)
+from medre.adapters.telegram.fake import FakeTelegramAdapter
+from medre.adapters.telegram.profile import CAPABILITIES
 from medre.adapters.telegram.renderer import TelegramRenderer
 
 TARGET = "tg-bridge"
@@ -58,6 +74,48 @@ def message(
     )
 
 
+REPLY_ID = "55"
+BOUND_FACT = RelationTargetFact(
+    status="bound",
+    adapter=TARGET,
+    native_channel_id=SAMPLE_CHANNEL,
+    native_message_id=REPLY_ID,
+    direction="outbound",
+)
+OUT_OF_SCOPE_FACT = RelationTargetFact(status="out_of_scope")
+WRONG_ADAPTER_FACT = RelationTargetFact(
+    status="bound",
+    adapter="other-bridge",
+    native_channel_id=SAMPLE_CHANNEL,
+    native_message_id=REPLY_ID,
+)
+WRONG_CHAT_FACT = RelationTargetFact(
+    status="bound",
+    adapter=TARGET,
+    native_channel_id="-1009999999999",
+    native_message_id=REPLY_ID,
+)
+MALFORMED_ID_FACT = RelationTargetFact(
+    status="bound",
+    adapter=TARGET,
+    native_channel_id=SAMPLE_CHANNEL,
+    native_message_id="055",
+    direction="outbound",
+)
+
+
+def reply_relation(fact: RelationTargetFact | None = BOUND_FACT) -> EventRelation:
+    return EventRelation(
+        relation_type="reply",
+        target_event_id="tg-target",
+        target_native_ref=NativeRef(TARGET, SAMPLE_CHANNEL, REPLY_ID),
+        key=None,
+        fallback_text="Earlier topic",
+        metadata={},
+        target_fact=fact,
+    )
+
+
 def project(**fields: Any):
     def _project(*a: Any, **kw: Any) -> dict[str, str | None]:
         return {"source_sender_label": "River", **fields}
@@ -75,13 +133,14 @@ def renderer(monkeypatch):
 
 
 async def render(renderer, event=None, **ctx_overrides):
+    ctx: dict[str, object] = {"delivery_strategy": "direct"}
+    ctx.update(ctx_overrides)
     return await renderer.render(
         message() if event is None else event,
         RenderingContext(
             target_adapter=TARGET,
             target_platform="telegram",
-            delivery_strategy="direct",
-            **ctx_overrides,
+            **ctx,
         ),
     )
 
@@ -288,3 +347,313 @@ async def test_unusable_sender_leaves_no_prefix_metadata(renderer, monkeypatch):
     result = await render(renderer)
     assert result.payload["text"] == "Hello from Matrix"
     assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+# ---------------------------------------------------------------------------
+# Native reply parity
+# ---------------------------------------------------------------------------
+
+
+async def test_bound_reply_represents_the_relation_natively(renderer):
+    event = replace_event(message(), relations=(reply_relation(),))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["text"] == "[MA] River: Hello from Matrix"
+    assert result.payload["reply_native_ref"] == REPLY_ID
+    assert result.payload["reply_fallback_text"] == "Earlier topic"
+    assert result.fallback_applied is None
+
+
+async def test_bound_reply_keeps_the_kind_specific_text(renderer):
+    event = replace_event(
+        message(),
+        event_kind=EventKind.PRESENCE_CHANGED,
+        payload={"user": "River", "status": "away"},
+        relations=(reply_relation(),),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    # Core's kind-specific extraction describes presence events; the bound
+    # reply rides the native ref instead of degrading the description away.
+    assert result.payload["text"] == "[MA] River: River is now away"
+    assert result.payload["reply_native_ref"] == REPLY_ID
+    assert "[replying to:" not in result.payload["text"]
+
+
+@pytest.mark.parametrize(
+    "fact",
+    [
+        OUT_OF_SCOPE_FACT,
+        None,
+        WRONG_ADAPTER_FACT,
+        WRONG_CHAT_FACT,
+        MALFORMED_ID_FACT,
+    ],
+)
+async def test_unresolved_reply_keeps_the_inline_fallback(renderer, fact):
+    event = replace_event(message(), relations=(reply_relation(fact),))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload == {
+        "text": "[MA] River: [replying to: Earlier topic] Hello from Matrix"
+    }
+    assert result.fallback_applied == "relation_reply"
+
+
+async def test_bound_reply_in_a_topic_address_binds_by_chat_scope(renderer):
+    event = replace_event(message(), relations=(reply_relation(),))
+    result = await render(renderer, event, target_channel=f"{SAMPLE_CHANNEL}/7")
+    assert result.payload["reply_native_ref"] == REPLY_ID
+
+
+async def test_reply_needs_exactly_one_reply_relation(renderer):
+    event = replace_event(message(), relations=(reply_relation(), reply_relation()))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "reply_native_ref" not in result.payload
+    assert "[replying to: Earlier topic]" in result.payload["text"]
+
+
+async def test_strategy_fallback_never_resolves_a_native_reply(renderer):
+    event = replace_event(message(), relations=(reply_relation(),))
+    result = await render(
+        renderer,
+        event,
+        delivery_strategy="fallback_text",
+        target_channel=CHANNEL,
+    )
+    assert "reply_native_ref" not in result.payload
+    assert result.fallback_applied == "strategy_fallback_text"
+    assert "[replying to: Earlier topic]" in result.payload["text"]
+
+
+async def test_reply_fallback_text_stays_within_the_char_budget(renderer):
+    long_quote = "quote " * 20
+    relation = replace_event(reply_relation(), fallback_text=long_quote)
+    event = replace_event(message(), relations=(relation,))
+    result = await render(renderer, event, max_text_chars=60, target_channel=CHANNEL)
+    text = result.payload["text"]
+    quote = result.payload["reply_fallback_text"]
+    wrapper = len(REPLY_FALLBACK_TEMPLATE.format(quote="", text=""))
+    # The degraded re-send wraps the budgeted quote in front of the body,
+    # so the wrapper itself must fit the budget by construction.
+    assert len(text) + len(quote) + wrapper <= 60
+    assert len(quote) < len(long_quote)
+    assert result.metadata["reply_fallback_truncated"] is True
+
+
+async def test_oversized_bound_body_leaves_the_composed_fallback_in_budget(renderer):
+    event = replace_event(message(text="x" * 120), relations=(reply_relation(),))
+    result = await render(renderer, event, max_text_chars=60, target_channel=CHANNEL)
+    composed = REPLY_FALLBACK_TEMPLATE.format(
+        quote=result.payload["reply_fallback_text"], text=result.payload["text"]
+    )
+    wrapper = len(REPLY_FALLBACK_TEMPLATE.format(quote="", text=""))
+    # The body yields to the reserved wrapper before truncation, so the
+    # composed degraded re-send the delivery gate checks stays within budget
+    # and the quote keeps whatever budget remains.
+    assert len(composed) <= 60
+    assert len(result.payload["text"]) == 60 - wrapper
+    assert result.payload["reply_fallback_text"] == ""
+    assert result.metadata["reply_fallback_truncated"] is True
+
+
+async def test_bound_reply_fallback_fits_the_utf8_byte_budget(renderer):
+    relation = replace_event(reply_relation(), fallback_text="🌊" * 20)
+    event = replace_event(message(text="🌍" * 13), relations=(relation,))
+    result = await render(renderer, event, max_text_bytes=102, target_channel=CHANNEL)
+    composed = REPLY_FALLBACK_TEMPLATE.format(
+        quote=result.payload["reply_fallback_text"], text=result.payload["text"]
+    )
+    prefix_bytes = len("[MA] River: ".encode())
+    wrapper_bytes = len(REPLY_FALLBACK_TEMPLATE.format(quote="", text="").encode())
+    # The body keeps its bytes; the quote is cut to the byte remainder on a
+    # character boundary (whole 4-byte code points, never a partial one).
+    assert len(result.payload["text"].encode()) == prefix_bytes + 13 * 4
+    assert result.payload["reply_fallback_text"] == "🌊" * 5
+    assert len(composed.encode()) <= 102
+    assert len(composed.encode()) == wrapper_bytes + prefix_bytes + 13 * 4 + 5 * 4
+    assert result.metadata["reply_fallback_truncated"] is True
+
+
+async def test_oversized_bound_body_yields_bytes_to_the_fallback_wrapper(renderer):
+    event = replace_event(message(text="🌍" * 20), relations=(reply_relation(),))
+    result = await render(renderer, event, max_text_bytes=80, target_channel=CHANNEL)
+    composed = REPLY_FALLBACK_TEMPLATE.format(
+        quote=result.payload["reply_fallback_text"], text=result.payload["text"]
+    )
+    # The wrapper's 16 bytes are reserved before the body is truncated, so
+    # the composed degraded re-send the delivery gate checks fits the budget.
+    assert len(result.payload["text"].encode()) == len("[MA] River: ") + 13 * 4
+    assert result.payload["reply_fallback_text"] == ""
+    assert len(composed.encode()) <= 80
+    assert result.metadata["reply_fallback_truncated"] is True
+
+
+async def test_unrepresented_relations_still_report_their_fallback(renderer):
+    thread_relation = EventRelation(
+        relation_type="thread",
+        target_event_id="earlier",
+        target_native_ref=None,
+        key=None,
+        fallback_text="Earlier topic",
+    )
+    event = replace_event(message(), relations=(reply_relation(), thread_relation))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["reply_native_ref"] == REPLY_ID
+    assert "[thread on: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == "relation_thread"
+
+
+# ---------------------------------------------------------------------------
+# Fake and capability coherence
+# ---------------------------------------------------------------------------
+
+
+async def started_fake():
+    fake = FakeTelegramAdapter("tg-fake")
+    ctx = AdapterContext(
+        adapter_id="tg-fake",
+        publish_inbound=AsyncMock(),
+        logger=logging.getLogger(__name__),
+        clock=lambda: datetime.now(timezone.utc),
+        shutdown_event=asyncio.Event(),
+    )
+    await fake.start(ctx)
+    return fake
+
+
+def test_capability_declares_native_replies_shared_by_fake_and_real():
+    assert CAPABILITIES.replies == "native"
+
+
+async def test_fake_health_carries_the_shared_declaration():
+    fake = await started_fake()
+    try:
+        assert (await fake.health_check()).capabilities is CAPABILITIES
+    finally:
+        await fake.stop()
+
+
+def test_fake_event_can_carry_a_reply_relation():
+    fake = FakeTelegramAdapter("tg-fake")
+    event = fake.make_event(
+        text="hello", event_kind="message.text", reply_to_native_id="77"
+    )
+    assert event.event_id.startswith(f"telegram:tg-fake:{SAMPLE_CHANNEL}:")
+    assert len(event.relations) == 1
+    relation = event.relations[0]
+    assert relation.relation_type == "reply"
+    assert relation.target_event_id is None
+    assert relation.target_fact is None
+    assert relation.target_native_ref == NativeRef("tg-fake", SAMPLE_CHANNEL, "77")
+
+
+async def test_fake_ingress_and_delivery_share_one_id_allocator():
+    fake = await started_fake()
+    try:
+        delivered = await fake.deliver(
+            RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "hi"})
+        )
+        event = fake.make_event(text="hello", event_kind="message.text")
+        ingress_id = event.source_native_ref.native_message_id
+        assert ingress_id.isascii() and ingress_id.isdigit() and int(ingress_id) > 0
+        assert ingress_id != delivered.native_message_id
+    finally:
+        await fake.stop()
+
+
+def test_fake_instances_of_one_adapter_continue_one_id_namespace():
+    first = FakeTelegramAdapter("tg-fake")
+    second = FakeTelegramAdapter("tg-fake")
+    seeded = first.make_event(text="hello", event_kind="message.text")
+    replayed = second.make_event(text="hello", event_kind="message.text")
+    # A new instance continues the adapter's module-level namespace instead
+    # of restarting at 1, so the canonical event IDs never collide.
+    assert (
+        seeded.source_native_ref.native_message_id
+        != replayed.source_native_ref.native_message_id
+    )
+    assert seeded.event_id != replayed.event_id
+
+
+async def test_fake_deliver_shares_the_real_payload_contract():
+    fake = await started_fake()
+    try:
+        handoff = await fake.deliver(
+            RenderingResult(
+                "src",
+                "tg-fake",
+                SAMPLE_CHANNEL,
+                {
+                    "text": "hi",
+                    "reply_native_ref": REPLY_ID,
+                    "reply_fallback_text": "Earlier topic",
+                },
+            )
+        )
+        assert handoff.native_channel_id == SAMPLE_CHANNEL
+        with pytest.raises(AdapterPermanentError, match="unexpected"):
+            await fake.deliver(
+                RenderingResult(
+                    "src", "tg-fake", SAMPLE_CHANNEL, {"text": "hi", "bogus": True}
+                )
+            )
+    finally:
+        await fake.stop()
+
+
+async def test_fake_deliver_splits_topic_addresses_like_the_real_adapter():
+    fake = await started_fake()
+    try:
+        handoff = await fake.deliver(
+            RenderingResult("src", "tg-fake", f"{SAMPLE_CHANNEL}/7", {"text": "hi"})
+        )
+        assert handoff.native_channel_id == SAMPLE_CHANNEL
+        assert handoff.native_thread_id == "7"
+        plain = await fake.deliver(
+            RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "hi"})
+        )
+        assert plain.native_channel_id == SAMPLE_CHANNEL
+        assert plain.native_thread_id is None
+    finally:
+        await fake.stop()
+
+
+async def test_fake_produced_ids_round_trip_as_native_reply_targets(renderer):
+    fake = await started_fake()
+    try:
+        seeded = await fake.deliver(
+            RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "seed"})
+        )
+        produced = seeded.native_message_id
+        assert produced.isascii() and produced.isdigit() and int(produced) > 0
+        event = fake.make_event(
+            text="hello", event_kind="message.text", reply_to_native_id=produced
+        )
+        assert event.relations[0].target_native_ref == NativeRef(
+            "tg-fake", SAMPLE_CHANNEL, produced
+        )
+        relation = EventRelation(
+            relation_type="reply",
+            target_event_id="tg-target",
+            target_native_ref=NativeRef(TARGET, SAMPLE_CHANNEL, produced),
+            key=None,
+            fallback_text="Earlier topic",
+            metadata={},
+            target_fact=RelationTargetFact(
+                status="bound",
+                adapter=TARGET,
+                native_channel_id=SAMPLE_CHANNEL,
+                native_message_id=produced,
+                direction="outbound",
+            ),
+        )
+        result = await render(
+            renderer,
+            replace_event(message(), relations=(relation,)),
+            target_channel=CHANNEL,
+        )
+        assert result.payload["reply_native_ref"] == produced
+        replayed = await fake.deliver(
+            RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, result.payload)
+        )
+        assert replayed.native_message_id.isdigit()
+    finally:
+        await fake.stop()

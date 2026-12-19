@@ -13,12 +13,28 @@ from medre.core.rendering.attribution import (
 )
 
 SAMPLE_CHANNEL = "-1001234567890"
+_MESSAGE_ID = re.compile(r"[1-9][0-9]{0,18}")
 
 # One Bot API consumer per token: shared operator guidance for the runtime
 # poller and the SDK-free address command.
 CONFLICT = (
     "Telegram polling requires one consumer per bot token and no configured webhook"
 )
+
+# The one inline reply shape shared by the renderer's quote budget and the
+# degraded re-send: reserving the wrapper length keeps a budgeted fallback
+# plus body within the character cap by construction.
+REPLY_FALLBACK_TEMPLATE = "[replying to: {quote}] {text}"
+
+
+def parse_message_id(value: object) -> int:
+    """Read one canonical positive Telegram message ID string."""
+    if not isinstance(value, str) or _MESSAGE_ID.fullmatch(value) is None:
+        raise ValueError("expected a positive decimal Telegram message ID")
+    message_id = int(value)
+    if message_id >= 2**63:
+        raise ValueError("Telegram message ID is out of range")
+    return message_id
 
 
 def parse_address(value: object) -> tuple[int, int | None]:

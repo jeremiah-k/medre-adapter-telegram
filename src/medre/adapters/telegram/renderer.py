@@ -28,6 +28,18 @@ prefix plus text within the effective character budget (the smaller of
 the rendering context budget and the Telegram bound) instead of cutting
 only the body — the prefix always counts against the budget.
 Truncation is reported in rendering metadata, never hidden.
+
+**Native replies.** A destination-bound reply relation renders as a native
+Telegram reply: the payload carries ``reply_native_ref`` plus a
+budget-checked ``reply_fallback_text`` pair, and the reply prose is not
+duplicated inline. The composed degraded re-send shares the body's budget:
+the empty fallback wrapper is reserved before the body is truncated and the
+quote is cut to whatever budget remains. Binding resolves through core
+``destination_native_message_id`` with ``require_fact=True`` — raw native
+references never drive sends — scoped to the destination chat, because
+Telegram message IDs are chat-scoped and forum topics share that ID space.
+Unbound, wrong-scope, or non-direct deliveries keep the readable inline
+``[replying to: …]`` fallback with ``fallback_applied="relation_reply"``.
 """
 
 from __future__ import annotations
@@ -42,6 +54,10 @@ from medre.core.rendering.attribution import (
     format_default_relay_prefix,
     resolve_relay_attribution,
 )
+from medre.core.rendering.relations import (
+    destination_native_message_id,
+    relation_target_display,
+)
 from medre.core.rendering.renderer import (
     FallbackApplied,
     RenderingContext,
@@ -53,8 +69,13 @@ from medre.core.rendering.text_helpers import (
     truncate_text,
     truncate_text_bytes,
 )
+from msgspec.structs import replace as replace_event
+
+from .config import REPLY_FALLBACK_TEMPLATE, parse_address, parse_message_id
 
 if TYPE_CHECKING:
+    from medre.core.events import EventRelation
+
     from .config import TelegramConfig
 
 _TEXT_RENDERER = TextRenderer()
@@ -63,6 +84,32 @@ _TEXT_RENDERER = TextRenderer()
 # capability declaration (``CAPABILITIES.max_text_chars``) and delivery
 # gate enforce the same bound.
 TEXT_CHARS_LIMIT = 4_096
+
+
+def _bound_reply(
+    event: CanonicalEvent, ctx: RenderingContext
+) -> tuple[EventRelation, str] | None:
+    """Resolve the one destination-bound reply relation and its native ID."""
+    if ctx.delivery_strategy != "direct" or not ctx.target_channel:
+        return None
+    replies = [rel for rel in event.relations if rel.relation_type == "reply"]
+    if len(replies) != 1:
+        return None
+    relation = replies[0]
+    try:
+        chat, _topic = parse_address(ctx.target_channel)
+    except ValueError:
+        return None
+    native_message_id = destination_native_message_id(
+        relation, ctx.target_adapter, str(chat), require_fact=True
+    )
+    if native_message_id is None:
+        return None
+    try:
+        parse_message_id(native_message_id)
+    except ValueError:
+        return None
+    return relation, native_message_id
 
 
 class TelegramRenderer:
@@ -115,7 +162,24 @@ class TelegramRenderer:
                 f"{sorted(self._configs.keys())}"
             ) from None
 
-        text = extract_event_text(event)
+        reply_binding = _bound_reply(event, ctx)
+        if reply_binding is not None:
+            reply_relation, reply_native_id = reply_binding
+            # Core's extract_event_text carries the kind-specific text (for
+            # example a presence description); the natively represented reply
+            # is lifted out so only the remaining relations degrade inline.
+            text = extract_event_text(
+                replace_event(
+                    event,
+                    relations=tuple(
+                        rel for rel in event.relations if rel is not reply_relation
+                    ),
+                )
+            )
+        else:
+            reply_relation = None
+            reply_native_id = None
+            text = extract_event_text(event)
         is_fallback = ctx.delivery_strategy == "fallback_text"
 
         prefix_template = adapter_config.relay_prefix
@@ -175,14 +239,31 @@ class TelegramRenderer:
         max_text_chars = max(0, min(selected_max_text_chars, TEXT_CHARS_LIMIT))
 
         original_length = len(text)
-        text, truncated_chars = truncate_text(text, max_text_chars=max_text_chars)
-        text, truncated_bytes, _, _ = truncate_text_bytes(text, ctx.max_text_bytes)
+        if reply_binding is not None:
+            # The delivery gate composes the degraded re-send as
+            # REPLY_FALLBACK_TEMPLATE.format(quote=..., text=...), so the
+            # empty wrapper is reserved from the character and UTF-8 byte
+            # budgets before the body is truncated and the quote receives
+            # whatever remains in both budgets, cut on character boundaries.
+            wrapper = REPLY_FALLBACK_TEMPLATE.format(quote="", text="")
+            wrapper_chars = len(wrapper)
+            wrapper_bytes = len(wrapper.encode("utf-8"))
+            body_char_budget = max(0, max_text_chars - wrapper_chars)
+            body_byte_budget = (
+                None
+                if ctx.max_text_bytes is None
+                else max(0, ctx.max_text_bytes - wrapper_bytes)
+            )
+        else:
+            body_char_budget = max_text_chars
+            body_byte_budget = ctx.max_text_bytes
+        text, truncated_chars = truncate_text(text, max_text_chars=body_char_budget)
+        text, truncated_bytes, _, _ = truncate_text_bytes(text, body_byte_budget)
         was_truncated = truncated_chars or truncated_bytes
         if has_body and len(text) <= len(rendered_prefix):
             raise ValueError("Telegram text budget leaves no room for the message body")
 
         content: dict[str, object] = {"text": text}
-
         metadata: dict[str, object] = {
             "renderer": self.name,
             "original_length": original_length,
@@ -190,8 +271,32 @@ class TelegramRenderer:
             "max_text_chars": max_text_chars,
             "truncated": was_truncated,
         }
+        if reply_binding is not None:
+            fallback_quote = " ".join(relation_target_display(reply_relation).split())
+            quote_char_budget = max(0, max_text_chars - len(text) - wrapper_chars)
+            fallback_quote, quote_truncated = truncate_text(
+                fallback_quote, max_text_chars=quote_char_budget
+            )
+            if ctx.max_text_bytes is None:
+                quote_byte_truncated = False
+            else:
+                quote_byte_budget = max(
+                    0,
+                    ctx.max_text_bytes - len(text.encode("utf-8")) - wrapper_bytes,
+                )
+                fallback_quote, quote_byte_truncated, _, _ = truncate_text_bytes(
+                    fallback_quote, quote_byte_budget
+                )
+            metadata["reply_fallback_truncated"] = bool(
+                was_truncated or quote_truncated or quote_byte_truncated
+            )
+            content["reply_native_ref"] = reply_native_id
+            content["reply_fallback_text"] = fallback_quote
 
-        relation = event.relations[0] if event.relations else None
+        represented = () if reply_relation is None else (reply_relation,)
+        relation = next(
+            (rel for rel in event.relations if rel not in represented), None
+        )
         fallback_applied: FallbackApplied | None = None
         if is_fallback:
             fallback_applied = "strategy_fallback_text"

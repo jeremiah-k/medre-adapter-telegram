@@ -39,8 +39,11 @@ refuses a message if the prefix leaves no space for any of its body. It
 disables link previews and supports plain text in private chats, groups,
 supergroups, and existing forum topics you list in the configuration.
 
-Replies, reactions, edits, deletes, attachments, and typing notifications
-are outside this release.
+Replies are delivered as native Telegram replies when core binds the
+destination target; without a bound target the reply degrades to a
+readable inline `[replying to: ...]` prefix in the message body.
+Reactions, edits, deletes, attachments, and typing notifications are
+outside this release.
 
 A message from Matrix can appear as `[MA] River: See you at six`. Add an
 `origin_label` to the source adapter to show a name like `[MA] River/Workshop:`.

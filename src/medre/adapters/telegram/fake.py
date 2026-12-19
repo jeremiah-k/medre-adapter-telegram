@@ -1,7 +1,9 @@
 """Network-free Telegram adapter used by configuration smoke tests."""
 
+from __future__ import annotations
+
 from datetime import UTC, datetime
-from uuid import uuid4
+from itertools import count
 
 from medre.core.contracts import (
     AdapterContext,
@@ -11,13 +13,29 @@ from medre.core.contracts import (
     AdapterPermanentError,
     AdapterRole,
 )
-from medre.core.events.canonical import CanonicalEvent
+from medre.core.events.canonical import CanonicalEvent, NativeRef
 from medre.core.events.kinds import EventKind
 from medre.core.rendering.renderer import RenderingResult
 
-from .config import SAMPLE_CHANNEL
+from .adapter import native_reply_id
+from .config import SAMPLE_CHANNEL, parse_address
 from .events import fake_event
 from .profile import CAPABILITIES, VERSION
+
+# One allocator per adapter ID, held at module level so a new fake
+# instance continues that adapter's namespace instead of restarting at 1
+# and re-minting IDs of events another instance already carried. Ingress
+# (make_event) and delivery (deliver) share it, keeping IDs unique
+# positive decimals usable as reply targets.
+_NATIVE_IDS: dict[str, count[int]] = {}
+
+
+def _next_native_id(adapter_id: str) -> str:
+    allocator = _NATIVE_IDS.get(adapter_id)
+    if allocator is None:
+        allocator = count(1)
+        _NATIVE_IDS[adapter_id] = allocator
+    return str(next(allocator))
 
 
 class FakeTelegramAdapter(AdapterContract):
@@ -47,17 +65,35 @@ class FakeTelegramAdapter(AdapterContract):
             "healthy" if self.ctx else "unknown",
         )
 
-    def make_event(self, *, text: str, event_kind: str) -> CanonicalEvent:
+    def make_event(
+        self, *, text: str, event_kind: str, reply_to_native_id: str | None = None
+    ) -> CanonicalEvent:
         if event_kind != EventKind.MESSAGE_TEXT:
             raise ValueError("the Telegram fake supports text messages")
         timestamp = self.ctx.clock() if self.ctx else datetime.now(UTC)
-        return fake_event(self.adapter_id, text, timestamp)
+        reply = (
+            NativeRef(self.adapter_id, SAMPLE_CHANNEL, reply_to_native_id)
+            if reply_to_native_id is not None
+            else None
+        )
+        return fake_event(
+            self.adapter_id,
+            text,
+            timestamp,
+            reply=reply,
+            message_id=_next_native_id(self.adapter_id),
+        )
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         if not self.ctx:
             raise AdapterPermanentError("the Telegram fake is stopped")
+        # Share the real adapter's reply-payload gate so both refuse the same
+        # malformed reply payloads.
+        native_reply_id(result.payload)
+        chat, topic = parse_address(result.target_channel or SAMPLE_CHANNEL)
         return AdapterHandoffResult(
-            native_message_id=uuid4().hex,
-            native_channel_id=result.target_channel or SAMPLE_CHANNEL,
+            native_message_id=_next_native_id(self.adapter_id),
+            native_channel_id=str(chat),
+            native_thread_id=str(topic) if topic is not None else None,
             confirmation_level="remote_service",
         )

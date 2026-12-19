@@ -2,10 +2,9 @@
 
 from collections.abc import Mapping
 from datetime import datetime
-from uuid import uuid4
 
 from medre.adapters.metadata import current_namespace, versioned_namespace
-from medre.core.events.canonical import CanonicalEvent, NativeRef
+from medre.core.events.canonical import CanonicalEvent, EventRelation, NativeRef
 from medre.core.events.kinds import EventKind
 from medre.core.events.metadata import EventMetadata, NativeMetadata
 
@@ -41,8 +40,20 @@ def message_event(
     timestamp: datetime,
     author_id: str,
     author_name: str,
+    reply: NativeRef | None = None,
 ) -> CanonicalEvent:
     address = chat_id if thread_id is None else f"{chat_id}/{thread_id}"
+    relations: tuple[EventRelation, ...] = ()
+    if reply is not None:
+        relations = (
+            EventRelation(
+                relation_type="reply",
+                target_event_id=None,
+                target_native_ref=reply,
+                key=None,
+                fallback_text=None,
+            ),
+        )
     return CanonicalEvent(
         event_id=f"telegram:{adapter_id}:{chat_id}:{message_id}",
         event_kind=EventKind.MESSAGE_TEXT,
@@ -53,7 +64,7 @@ def message_event(
         source_channel_id=address,
         parent_event_id=None,
         lineage=(),
-        relations=(),
+        relations=relations,
         payload={"text": text},
         metadata=EventMetadata(
             native=NativeMetadata(
@@ -70,14 +81,28 @@ def message_event(
     )
 
 
-def fake_event(adapter_id: str, text: str, timestamp: datetime) -> CanonicalEvent:
+def fake_event(
+    adapter_id: str,
+    text: str,
+    timestamp: datetime,
+    reply: NativeRef | None = None,
+    *,
+    message_id: str,
+) -> CanonicalEvent:
+    """Build one fake ingress event with the adapter-supplied message ID.
+
+    The caller's allocator owns the ID: unique positive decimal strings so
+    that reply relations seeded from a fake-produced ID pass every decimal
+    native-ID gate between the fake, the renderer, and core.
+    """
     return message_event(
         adapter_id,
         chat_id=SAMPLE_CHANNEL,
         thread_id=None,
-        message_id=uuid4().hex,
+        message_id=message_id,
         text=text,
         timestamp=timestamp,
         author_id="2",
         author_name="Example sender",
+        reply=reply,
     )

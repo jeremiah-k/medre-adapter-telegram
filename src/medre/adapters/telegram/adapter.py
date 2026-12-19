@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from medre.core.contracts import (
@@ -16,10 +17,50 @@ from medre.core.contracts import (
     DuplicateEventError,
 )
 from medre.core.contracts.delivery import DeferredHandoffFailed
+from medre.core.events.canonical import NativeRef
 
-from .config import TelegramConfig, parse_address
+from .config import (
+    REPLY_FALLBACK_TEMPLATE,
+    TelegramConfig,
+    parse_address,
+    parse_message_id,
+)
 from .events import message_event
 from .profile import CAPABILITIES, VERSION
+
+_REPLY_PAYLOAD_KEYS = frozenset({"text", "reply_native_ref", "reply_fallback_text"})
+
+
+def native_reply_id(payload: Mapping[str, object]) -> int | None:
+    """Read the native reply target from a rendered payload, fail closed.
+
+    The real adapter and the fake share this gate: only the exact rendered
+    payload keys are accepted, the reply pair (``reply_native_ref`` plus
+    ``reply_fallback_text``) is all-or-nothing, and the native reference must
+    be a canonical positive decimal Telegram message ID. Any foreign key or
+    malformed pair is a permanent payload error, never a silent degradation.
+    """
+    foreign = payload.keys() - _REPLY_PAYLOAD_KEYS
+    if foreign:
+        raise AdapterPermanentError(
+            f"Telegram payload carries unexpected keys: {', '.join(sorted(foreign))}"
+        )
+    native_ref = payload.get("reply_native_ref")
+    fallback_text = payload.get("reply_fallback_text")
+    if native_ref is None and fallback_text is None:
+        return None
+    if not isinstance(native_ref, str) or not isinstance(fallback_text, str):
+        raise AdapterPermanentError(
+            "Telegram reply payload requires the string reply_native_ref and "
+            "reply_fallback_text pair"
+        )
+    try:
+        return parse_message_id(native_ref)
+    except ValueError:
+        raise AdapterPermanentError(
+            "Telegram reply_native_ref must be a positive decimal Telegram message ID"
+        ) from None
+
 
 if TYPE_CHECKING:
     from aiogram.types import Message
@@ -84,6 +125,31 @@ class TelegramAdapter(AdapterContract):
             or not message.text
         ):
             return
+        reply: NativeRef | None = None
+        external = message.external_reply
+        if message.reply_to_message is not None:
+            # Message IDs are chat-scoped and forum topics share that ID
+            # space, so chat plus message ID names the target: same-topic
+            # replies and the implicit topic-root link carry no thread.
+            reply = NativeRef(
+                self.adapter_id,
+                chat,
+                str(message.reply_to_message.message_id),
+            )
+        elif (
+            external is not None
+            and external.chat is not None
+            and external.message_id is not None
+            and external.message_id > 0
+        ):
+            # A reply to a message in another forum topic arrives as
+            # external_reply, which names its target through its own chat
+            # and message ID and carries no topic identity.
+            reply = NativeRef(
+                self.adapter_id,
+                str(external.chat.id),
+                str(external.message_id),
+            )
         event = message_event(
             self.adapter_id,
             chat_id=chat,
@@ -93,6 +159,7 @@ class TelegramAdapter(AdapterContract):
             timestamp=message.date,
             author_id=str(sender.id),
             author_name=sender.full_name,
+            reply=reply,
         )
         provenance = "recovered" if self._is_stale_event(event) else "live"
         try:
@@ -143,6 +210,7 @@ class TelegramAdapter(AdapterContract):
                 "Telegram destination must be an allowed chat or topic"
             )
         chat, topic = parse_address(result.target_channel)
+        reply_message_id = native_reply_id(result.payload)
         text = result.payload.get("text")
         limit = CAPABILITIES.max_text_chars
         if (
@@ -153,13 +221,29 @@ class TelegramAdapter(AdapterContract):
             raise AdapterPermanentError(
                 "Telegram requires one nonempty text message of at most 4096 characters"
             )
+        reply_fallback_text = result.payload.get("reply_fallback_text")
+        if reply_message_id is not None and isinstance(reply_fallback_text, str):
+            if (
+                limit
+                and len(
+                    REPLY_FALLBACK_TEMPLATE.format(quote=reply_fallback_text, text=text)
+                )
+                > limit
+            ):
+                raise AdapterPermanentError(
+                    "Telegram reply fallback and text exceed the message budget"
+                )
+        else:
+            reply_fallback_text = None
         if self._session is None or not self._accepting:
             raise AdapterSendError("Telegram session is unavailable")
         provenance = result.attempt_provenance
         ctx = self.ctx
         sink = ctx.report_delivery_feedback if ctx is not None else None
         try:
-            message = await self._session.send(chat, topic, text)
+            sent = await self._session.send(
+                chat, topic, text, reply_message_id, reply_fallback_text
+            )
         except asyncio.CancelledError:
             # The service may have accepted the request before cancellation.
             # Core accepts exact-attempt terminal feedback while in_progress.
@@ -182,16 +266,19 @@ class TelegramAdapter(AdapterContract):
                         ctx.logger.warning("Telegram cancelled-send checkpoint failed")
             raise
         if (
-            message.chat.id != chat
-            or topic_id(message) != topic
-            or message.message_id <= 0
+            sent.message.chat.id != chat
+            or topic_id(sent.message) != topic
+            or sent.message.message_id <= 0
         ):
             raise AdapterPermanentError(
                 "Telegram response did not confirm the requested chat or topic; inspect the chat before replay"
             )
         return AdapterHandoffResult(
-            native_message_id=str(message.message_id),
+            native_message_id=str(sent.message.message_id),
             native_channel_id=str(chat),
             native_thread_id=str(topic) if topic is not None else None,
             confirmation_level="remote_service",
+            metadata=(
+                {"telegram": {"reply_degraded": True}} if sent.reply_degraded else {}
+            ),
         )
