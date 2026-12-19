@@ -359,10 +359,13 @@ class TelegramAdapter(AdapterContract):
 
         The destination must be an allowlisted chat or topic; the indicator
         itself is transient, source-claim-free state that identifies only the
-        relay account. A clear update makes no call: Telegram's indicator
-        expires on its own and cannot be stopped explicitly. A positive lease
-        shorter than the indicator's own lifetime makes no call either, so
-        the indicator never outlives the lease at the receiver.
+        relay account. A positive lease shorter than the indicator's own
+        lifetime makes no call, and a clear update makes no call either:
+        Telegram's indicator expires on its own and cannot be stopped
+        explicitly. The indicator's window starts when Telegram accepts the
+        request and cannot be cut short, so a lease that clears early, or a
+        slow acceptance, can leave the indicator visible a few seconds past
+        the lease.
         """
         if (
             self._session is None
