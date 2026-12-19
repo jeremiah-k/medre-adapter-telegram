@@ -692,21 +692,52 @@ async def test_fake_deliver_splits_topic_addresses_like_the_real_adapter():
 # ---------------------------------------------------------------------------
 
 
-def typing_update(channel: str, *, typing: bool = True):
+def typing_update(
+    channel: str, *, typing: bool = True, timeout_seconds: float | None = None
+):
     from medre.core.contracts.typing import TypingTarget, TypingUpdate
 
     # A zero timeout is the core-side clear; a positive timeout carries the
     # desired indicator lifetime.
-    return TypingUpdate(TypingTarget("tg-fake", channel), 30.0 if typing else 0.0)
+    if timeout_seconds is None:
+        timeout_seconds = 30.0 if typing else 0.0
+    return TypingUpdate(TypingTarget("tg-fake", channel), timeout_seconds)
 
 
 async def test_fake_typing_records_the_native_chat_action():
-    fake = await started_fake()
+    # The topic address is an explicitly configured destination here, like
+    # the bare chat.
+    fake = await started_fake((SAMPLE_CHANNEL, f"{SAMPLE_CHANNEL}/7"))
     try:
         await fake.send_typing(typing_update(SAMPLE_CHANNEL))
         assert fake.sent_typing == [(int(SAMPLE_CHANNEL), None)]
         await fake.send_typing(typing_update(f"{SAMPLE_CHANNEL}/7"))
         assert fake.sent_typing[-1] == (int(SAMPLE_CHANNEL), 7)
+    finally:
+        await fake.stop()
+
+
+async def test_fake_typing_skips_a_lease_shorter_than_the_indicator_lifetime():
+    fake = await started_fake()
+    try:
+        # The chat action holds the indicator for about five seconds and
+        # cannot be stopped, so the shorter lease makes no call.
+        await fake.send_typing(typing_update(SAMPLE_CHANNEL, timeout_seconds=1.0))
+        assert fake.sent_typing == []
+    finally:
+        await fake.stop()
+
+
+async def test_fake_typing_refuses_an_unconfigured_destination():
+    fake = await started_fake()
+    try:
+        # A valid but unconfigured topic refuses at the destination gate,
+        # before the parse and before the clear handling.
+        with pytest.raises(AdapterPermanentError, match="chat or topic"):
+            await fake.send_typing(typing_update(f"{SAMPLE_CHANNEL}/7"))
+        with pytest.raises(AdapterPermanentError, match="chat or topic"):
+            await fake.send_typing(typing_update(f"{SAMPLE_CHANNEL}/7", typing=False))
+        assert fake.sent_typing == []
     finally:
         await fake.stop()
 

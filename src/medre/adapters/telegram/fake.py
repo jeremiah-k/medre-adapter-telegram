@@ -20,6 +20,7 @@ from medre.core.events.kinds import EventKind
 from medre.core.rendering.renderer import RenderingResult
 
 from .adapter import (
+    TYPING_ACTION_SECONDS,
     delivery_destination,
     delivery_text,
     native_reaction,
@@ -71,14 +72,24 @@ class FakeTelegramAdapter(AdapterContract):
             raise AdapterSendError(
                 "the Telegram fake is unavailable for foreign typing targets"
             )
+        if update.target.channel_id not in self.chat_allowlist:
+            raise AdapterPermanentError(
+                "Telegram typing destination must be an allowed chat or topic"
+            )
+        if not update.typing:
+            # Telegram exposes no stop for the indicator, so a clear update
+            # records nothing and a lease shorter than the indicator's own
+            # lifetime fires no action either.
+            return
+        if update.timeout_seconds < TYPING_ACTION_SECONDS:
+            return
         try:
             chat, topic = parse_address(update.target.channel_id)
         except ValueError:
             raise AdapterPermanentError(
                 "Telegram typing destination must be an allowed chat or topic"
             ) from None
-        if update.typing:
-            self.sent_typing.append((chat, topic))
+        self.sent_typing.append((chat, topic))
 
     async def start(self, ctx: AdapterContext) -> None:
         self.ctx = ctx

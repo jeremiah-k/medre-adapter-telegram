@@ -32,6 +32,10 @@ from .profile import CAPABILITIES, VERSION
 
 _REPLY_PAYLOAD_KEYS = frozenset({"text", "reply_native_ref", "reply_fallback_text"})
 _REACTION_PAYLOAD_KEYS = frozenset({"reaction_native_ref", "reaction_emoji"})
+# One typing chat action holds the composing indicator for about five
+# seconds and Telegram exposes no explicit stop, so the action fires only
+# while the lease bound covers the indicator's own lifetime.
+TYPING_ACTION_SECONDS = 5.0
 
 
 def native_reaction(payload: Mapping[str, object]) -> tuple[int, str] | None:
@@ -356,7 +360,9 @@ class TelegramAdapter(AdapterContract):
         The destination must be an allowlisted chat or topic; the indicator
         itself is transient, source-claim-free state that identifies only the
         relay account. A clear update makes no call: Telegram's indicator
-        expires on its own and cannot be stopped explicitly.
+        expires on its own and cannot be stopped explicitly. A positive lease
+        shorter than the indicator's own lifetime makes no call either, so
+        the indicator never outlives the lease at the receiver.
         """
         if (
             self._session is None
@@ -370,6 +376,8 @@ class TelegramAdapter(AdapterContract):
                 "Telegram typing destination must be an allowed chat or topic"
             )
         if not update.typing:
+            return
+        if update.timeout_seconds < TYPING_ACTION_SECONDS:
             return
         chat, topic = parse_address(channel)
         await self._session.send_typing(chat, topic)

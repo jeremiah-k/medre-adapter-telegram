@@ -1650,6 +1650,13 @@ async def test_send_typing_ports_the_target_to_a_chat_action(bot):
             TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 0.0)
         )
         assert bot.send_chat_action.await_count == 2
+        # A lease shorter than the indicator's own lifetime makes no call
+        # either: the indicator cannot be stopped, so it must not outlive
+        # the lease bound at the receiver.
+        await adapter.send_typing(
+            TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 1.0)
+        )
+        assert bot.send_chat_action.await_count == 2
     finally:
         await adapter.stop()
 

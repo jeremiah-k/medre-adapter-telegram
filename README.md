@@ -47,7 +47,9 @@ a bound target in that scope the reply degrades to a readable inline
 While core holds a typing lease for an allowlisted chat or topic, the
 adapter shows the native composing indicator with one `typing` chat
 action. Clearing the lease makes no call: Telegram's indicator expires
-on its own after a few seconds.
+on its own after a few seconds. A lease shorter than the indicator's
+own lifetime makes no call either, so the indicator never outlives the
+lease at the receiver.
 
 Reactions are delivered natively when core binds the destination
 message in the route's declared scope: the relay account sets the
