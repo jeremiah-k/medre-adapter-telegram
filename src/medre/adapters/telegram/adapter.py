@@ -27,7 +27,7 @@ from .config import (
     parse_message_id,
     parse_reaction_emoji,
 )
-from .events import edit_event, message_event
+from .events import edit_event, message_event, reaction_event
 from .profile import CAPABILITIES, VERSION
 
 _REPLY_PAYLOAD_KEYS = frozenset({"text", "reply_native_ref", "reply_fallback_text"})
@@ -111,7 +111,7 @@ def native_reply_id(payload: Mapping[str, object]) -> int | None:
 
 
 if TYPE_CHECKING:
-    from aiogram.types import Message, Update
+    from aiogram.types import Message, MessageReactionUpdated, Update
     from medre.core.contracts.typing import TypingUpdate
     from medre.core.rendering.renderer import RenderingResult
 
@@ -164,6 +164,9 @@ class TelegramAdapter(AdapterContract):
         if update.edited_message is not None:
             await self._admit_edit(update.edited_message)
             return
+        if update.message_reaction is not None:
+            await self._admit_reaction(update.message_reaction)
+            return
         message = update.message
         if message is None:
             return
@@ -200,6 +203,47 @@ class TelegramAdapter(AdapterContract):
             await self.admit_inbound(event, provenance)
         except DuplicateEventError:
             pass
+
+    async def _admit_reaction(self, reaction: MessageReactionUpdated) -> None:
+        chat = str(reaction.chat.id)
+        # A reaction update names only the chat: Telegram carries no topic
+        # identity for reactions, so only a bare-chat allowlist entry can
+        # scope one honestly, and a topic-scoped route admits none.
+        if chat not in self._config.chat_allowlist:
+            return
+        actor = reaction.user
+        if actor is not None:
+            actor_id, actor_name = str(actor.id), actor.full_name
+        elif reaction.actor_chat is not None:
+            actor_id, actor_name = (
+                str(reaction.actor_chat.id),
+                reaction.actor_chat.title or "",
+            )
+        else:
+            return
+        for entry in reaction.new_reaction:
+            # Custom-emoji and paid reactions carry no canonical emoji key,
+            # and a malformed key must not enter canonical state unvalidated.
+            if entry.type != "emoji":
+                continue
+            try:
+                emoji = parse_reaction_emoji(entry.emoji)
+            except ValueError:
+                continue
+            event = reaction_event(
+                self.adapter_id,
+                chat_id=chat,
+                message_id=str(reaction.message_id),
+                emoji=emoji,
+                timestamp=reaction.date,
+                actor_id=actor_id,
+                actor_name=actor_name,
+            )
+            provenance = "recovered" if self._is_stale_event(event) else "live"
+            try:
+                await self.admit_inbound(event, provenance)
+            except DuplicateEventError:
+                pass
 
     async def _admit_message(self, message: Message) -> None:
         from .session import topic_id

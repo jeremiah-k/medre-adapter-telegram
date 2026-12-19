@@ -826,6 +826,18 @@ def test_fake_produces_edit_events_sharing_the_scheme():
     assert relation.target_native_ref == NativeRef("tg-fake", SAMPLE_CHANNEL, "44")
 
 
+def test_fake_produces_reaction_events_sharing_the_scheme():
+    fake = FakeTelegramAdapter("tg-fake")
+    event = fake.make_reaction_event(target_native_id="44", emoji="👍")
+    assert event.event_kind == EventKind.MESSAGE_REACTED
+    assert event.event_id == f"telegram:tg-fake:{SAMPLE_CHANNEL}:44:reaction:2:👍"
+    assert event.source_native_ref is None
+    relation = event.relations[0]
+    assert relation.relation_type == "reaction"
+    assert relation.key == "👍"
+    assert relation.target_native_ref == NativeRef("tg-fake", SAMPLE_CHANNEL, "44")
+
+
 async def test_bound_reaction_represents_the_event_natively(renderer):
     result = await render(renderer, reaction_event(), target_channel=CHANNEL)
     assert result.payload == {

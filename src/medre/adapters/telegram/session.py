@@ -103,7 +103,7 @@ class TelegramSession:
             request_timeout=REQUEST_TIMEOUT,
             # Messages, their edits, and user reactions are the update types
             # the adapter decodes; everything else stays unsubscribed.
-            allowed_updates=["message", "edited_message"],
+            allowed_updates=["message", "edited_message", "message_reaction"],
         )
 
     async def _poll(
@@ -176,6 +176,12 @@ class TelegramSession:
             and (not message.is_topic_message or topic_id(message) is not None)
         ):
             await on_update(update)
+        elif update.message_reaction is not None:
+            reaction = update.message_reaction
+            if reaction.chat.type in SUPPORTED_CHATS and (
+                reaction.user is not None or reaction.actor_chat is not None
+            ):
+                await on_update(update)
 
     async def close(self) -> None:
         try:

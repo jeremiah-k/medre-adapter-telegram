@@ -55,6 +55,13 @@ that cannot be an emoji at all (plain ASCII text such as `+1`), stays
 a readable inline `reacted ...` description; a wire-refused emoji
 fails the delivery closed instead of posting text noise.
 
+Inbound, a user reaction becomes a canonical reaction event attributed
+to the reacting user. Telegram reports reactions only in chats where
+the bot is an administrator, carries no topic identity for a reaction
+(so only bare-chat routes admit them), and never delivers updates for
+reactions set by bots. Removal updates do arrive, but they carry no
+replacement reaction to decode, so the adapter skips them.
+
 Edits arrive natively: an edited Telegram message becomes its own
 canonical edit event that references the original message, so other
 transports see the correction. Incoming edits from other transports
