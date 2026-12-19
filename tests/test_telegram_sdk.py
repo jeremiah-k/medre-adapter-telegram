@@ -119,6 +119,7 @@ def reaction_update(
     old=(),
     user=True,
     actor_chat_title=None,
+    is_forum=None,
 ):
     from aiogram.types import Update
 
@@ -127,8 +128,11 @@ def reaction_update(
             return {"type": "custom_emoji", "custom_emoji_id": "456"}
         return {"type": "emoji", "emoji": spec}
 
+    chat_payload = {"id": chat, "type": "supergroup"}
+    if is_forum is not None:
+        chat_payload["is_forum"] = is_forum
     payload = {
-        "chat": {"id": chat, "type": "supergroup"},
+        "chat": chat_payload,
         "message_id": message_id,
         "date": int(datetime.now(UTC).timestamp()),
         "old_reaction": [entry(spec) for spec in old],
@@ -243,7 +247,7 @@ async def test_edit_gates_drop_unrepresentable_updates(bot):
 async def test_inbound_emoji_reactions_become_canonical_reaction_events(bot):
     admitted = await admit_updates(
         bot,
-        reaction_update(41, message_id=31, new=("👍", "🔥")),
+        reaction_update(41, message_id=31, new=("👍", "🔥"), is_forum=False),
         allowlist=(PLAIN,),
     )
     assert len(admitted) == 2
@@ -298,10 +302,12 @@ async def test_reaction_subscription_requests_the_reaction_update_type(bot):
 async def test_reaction_decodes_skip_unrepresentable_and_removed_entries(bot):
     admitted = await admit_updates(
         bot,
-        reaction_update(41, new=("👍", "custom"), old=()),
+        reaction_update(41, new=("👍", "custom"), old=(), is_forum=False),
         reaction_update(42, new=(), old=("🔥",)),
         # A malformed or prose-shaped key never enters canonical state.
-        reaction_update(43, message_id=32, new=("👍", "\x07", "like", "x" * 65)),
+        reaction_update(
+            43, message_id=32, new=("👍", "\x07", "like", "x" * 65), is_forum=False
+        ),
         allowlist=(PLAIN,),
     )
     assert len(admitted) == 2
@@ -320,7 +326,9 @@ async def test_reactions_admit_only_bare_chat_routes_and_known_actors(bot):
     assert admitted == []
     attributed = await admit_updates(
         bot,
-        reaction_update(43, user=False, actor_chat_title="Workshop crew"),
+        reaction_update(
+            43, user=False, actor_chat_title="Workshop crew", is_forum=False
+        ),
         allowlist=(PLAIN,),
     )
     assert len(attributed) == 1
@@ -331,13 +339,191 @@ async def test_reactions_admit_only_bare_chat_routes_and_known_actors(bot):
 
 async def test_redelivered_reactions_map_to_one_event_id(bot):
     first = await admit_updates(
-        bot, reaction_update(41, message_id=31), allowlist=(PLAIN,)
+        bot, reaction_update(41, message_id=31, is_forum=False), allowlist=(PLAIN,)
     )
     replay = await admit_updates(
-        bot, reaction_update(41, message_id=31), allowlist=(PLAIN,)
+        bot, reaction_update(41, message_id=31, is_forum=False), allowlist=(PLAIN,)
     )
     assert len(first) == len(replay) == 1
     assert first[0].event_id == replay[0].event_id
+
+
+async def test_reactions_deny_unproven_forum_scope(bot):
+    # A reaction update names only the chat, so the target scope must be
+    # proven before admission: a forum chat denies, a supergroup denies
+    # unless is_forum is proven False (an omitted field is not proof), and
+    # a chat carrying any topic-scoped allowlist entry denies even next to
+    # a bare-chat entry.
+    denied = await admit_updates(
+        bot,
+        reaction_update(41, is_forum=True),
+        reaction_update(42, is_forum=None),
+        allowlist=(PLAIN,),
+    )
+    assert denied == []
+    mixed = await admit_updates(
+        bot,
+        reaction_update(43, is_forum=False),
+        allowlist=(PLAIN, f"{PLAIN}/{TOPIC}"),
+    )
+    assert mixed == []
+    admitted = await admit_updates(
+        bot, reaction_update(44, is_forum=False), allowlist=(PLAIN,)
+    )
+    assert len(admitted) == 1
+    assert admitted[0].relations[0].key == "👍"
+
+
+async def test_real_storage_lane_binds_edits_and_reactions_by_scope(tmp_path):
+    # The Q1 lane: one edit event and one reaction event are admitted
+    # through the real pipeline into SQLiteStorage, the bot's outbound
+    # Telegram copy of the target message is stored, and the runner's own
+    # enrichment binds each relation per destination scope. The bare-chat
+    # route binds — the bound_owned mutation proof for the edit, a bound
+    # referential fact for the reaction — while topic-scoped destinations
+    # (sibling topics, and a route naming a thread the bare record never
+    # carried) refuse with out_of_scope and suppress the mutation. Core
+    # carries no thread_scoped discriminator at this pin, so the full Q1
+    # outcome stays the cross-repo follow-up; this pins that real storage
+    # never crosses a topic boundary today.
+    from medre.core.engine.pipeline import PipelineConfig, PipelineRunner
+    from medre.core.events import (
+        CanonicalEvent,
+        EventKind,
+        EventMetadata,
+        EventRelation,
+    )
+    from medre.core.events.bus import EventBus
+    from medre.core.events.canonical import NativeMessageRef
+    from medre.core.planning import FallbackResolver, RelationResolver
+    from medre.core.planning.relation_binding import (
+        mutation_binding_suppression_error,
+    )
+    from medre.core.routing import Router
+    from medre.core.storage.sqlite.storage import SQLiteStorage
+
+    now = datetime.now(UTC)
+    target = CanonicalEvent(
+        event_id="matrix-target",
+        event_kind=EventKind.MESSAGE_CREATED,
+        schema_version=1,
+        timestamp=now,
+        source_adapter="matrix_bridge",
+        source_transport_id="@river:example.org",
+        source_channel_id="!room:example.org",
+        parent_event_id=None,
+        lineage=(),
+        relations=(),
+        payload={"text": "Original body"},
+        metadata=EventMetadata(),
+        source_native_ref=NativeRef("matrix_bridge", "!room:example.org", "$target"),
+    )
+
+    def aimed(event_id, kind, relation_type, payload, key=None, fallback=None):
+        relation = EventRelation(
+            relation_type=relation_type,
+            target_event_id="matrix-target",
+            target_native_ref=NativeRef("telegram_bridge", PLAIN, "31"),
+            key=key,
+            fallback_text=fallback,
+            metadata={},
+        )
+        return CanonicalEvent(
+            event_id=event_id,
+            event_kind=kind,
+            schema_version=1,
+            timestamp=now,
+            source_adapter="matrix_bridge",
+            source_transport_id="@river:example.org",
+            source_channel_id="!room:example.org",
+            parent_event_id=None,
+            lineage=(),
+            relations=(relation,),
+            payload=payload,
+            metadata=EventMetadata(),
+            source_native_ref=NativeRef("matrix_bridge", "!room:example.org", event_id),
+        )
+
+    edit = aimed(
+        "matrix-edit",
+        EventKind.MESSAGE_EDITED,
+        "edit",
+        {"text": "Corrected body"},
+        fallback="Corrected body",
+    )
+    reaction = aimed(
+        "matrix-reaction",
+        EventKind.MESSAGE_REACTED,
+        "reaction",
+        {"key": "👍"},
+        key="👍",
+    )
+
+    storage = SQLiteStorage(str(tmp_path / "lane.sqlite3"))
+    await storage.initialize()
+    try:
+        runner = PipelineRunner(
+            PipelineConfig(
+                storage=storage,
+                router=Router([]),
+                fallback_resolver=FallbackResolver(),
+                relation_resolver=RelationResolver(storage=storage),
+                adapters={},
+                event_bus=EventBus(),
+            )
+        )
+        for event in (target, edit, reaction):
+            admitted = await runner.admit_ingress(event, "live")
+            assert admitted.created and admitted.work_status == "pending"
+        # The bot's delivered copy is the outbound record binding resolves:
+        # the bare chat in native_channel_id, no topic.
+        await storage.store_native_ref(
+            NativeMessageRef(
+                id="nref-lane-outbound",
+                event_id="matrix-target",
+                adapter="telegram_bridge",
+                native_channel_id=PLAIN,
+                native_message_id="31",
+                native_thread_id=None,
+                native_relation_id=None,
+                direction="outbound",
+                metadata={},
+                created_at=now,
+            )
+        )
+
+        bound_edit = await runner._enrich_relations_for_target(
+            edit, "telegram_bridge", PLAIN
+        )
+        fact = bound_edit.relations[0].target_fact
+        assert fact is not None
+        assert fact.status == "bound_owned"
+        assert fact.native_channel_id == PLAIN
+        assert fact.native_message_id == "31"
+        assert fact.native_thread_id is None
+        assert fact.direction == "outbound"
+        assert mutation_binding_suppression_error(bound_edit) is None
+        bound_reaction = await runner._enrich_relations_for_target(
+            reaction, "telegram_bridge", PLAIN
+        )
+        referential = bound_reaction.relations[0].target_fact
+        assert referential is not None and referential.status == "bound"
+        assert referential.native_message_id == "31"
+
+        # Sibling topics and the thread-naming route the bare record never
+        # carried all refuse: no chat-scoped record matches a topic channel.
+        for channel in (f"{PLAIN}/{TOPIC}", f"{PLAIN}/{TOPIC + 1}"):
+            topic_edit = await runner._enrich_relations_for_target(
+                edit, "telegram_bridge", channel
+            )
+            assert topic_edit.relations[0].target_fact.status == "out_of_scope"
+            assert mutation_binding_suppression_error(topic_edit) is not None
+            topic_reaction = await runner._enrich_relations_for_target(
+                reaction, "telegram_bridge", channel
+            )
+            assert topic_reaction.relations[0].target_fact.status == "out_of_scope"
+    finally:
+        await storage.close()
 
 
 async def test_poll_receipts_confirm_only_admitted_prefix_and_reset_idle_offset(bot):

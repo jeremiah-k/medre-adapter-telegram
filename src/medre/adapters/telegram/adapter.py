@@ -207,8 +207,23 @@ class TelegramAdapter(AdapterContract):
     async def _admit_reaction(self, reaction: MessageReactionUpdated) -> None:
         chat = str(reaction.chat.id)
         # A reaction update names only the chat: Telegram carries no topic
-        # identity for reactions, so only a bare-chat allowlist entry can
-        # scope one honestly, and a topic-scoped route admits none.
+        # identity for reactions, so the target scope must be proven before
+        # admission. A forum chat denies outright; a supergroup denies
+        # unless is_forum is proven False (an omitted field is not proof);
+        # and a chat carrying any topic-scoped allowlist entry denies even
+        # alongside a bare-chat entry. The absence of a topic in the update
+        # is never evidence of scope.
+        if (
+            reaction.chat.is_forum is True
+            or (
+                reaction.chat.type == "supergroup"
+                and reaction.chat.is_forum is not False
+            )
+            or any(
+                entry.startswith(f"{chat}/") for entry in self._config.chat_allowlist
+            )
+        ):
+            return
         if chat not in self._config.chat_allowlist:
             return
         actor = reaction.user

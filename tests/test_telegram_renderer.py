@@ -699,17 +699,10 @@ def test_capability_declares_the_transient_typing_port():
 # ---------------------------------------------------------------------------
 
 REACTION_TARGET_ID = "77"
-REACTION_BOUND_FACT = RelationTargetFact(
-    status="bound",
-    adapter=TARGET,
-    native_channel_id=SAMPLE_CHANNEL,
-    native_message_id=REACTION_TARGET_ID,
-    direction="outbound",
-)
 
 
 def reaction_relation(
-    fact: RelationTargetFact | None = REACTION_BOUND_FACT, key: str = "👍"
+    fact: RelationTargetFact | None, key: str = "👍"
 ) -> EventRelation:
     return EventRelation(
         relation_type="reaction",
@@ -722,13 +715,93 @@ def reaction_relation(
     )
 
 
-def reaction_event(relations: tuple[EventRelation, ...] | None = None):
+def reaction_event(
+    relations: tuple[EventRelation, ...] | None = None,
+    fact: RelationTargetFact | None = None,
+):
     return replace_event(
         message(),
         event_kind=EventKind.MESSAGE_REACTED,
         payload={"text": ""},
-        relations=(reaction_relation(),) if relations is None else relations,
+        relations=(reaction_relation(fact),) if relations is None else relations,
     )
+
+
+@pytest.fixture
+async def bound_reaction_fact(tmp_path):
+    """Produce the bound reaction fact by real binding, never by hand.
+
+    The target canonical event and the bot's outbound Telegram copy are
+    stored in real SQLiteStorage, and core's relation enricher binds the
+    reaction relation for the bare chat route — the same storage-backed
+    binding the delivery runner performs before rendering.
+    """
+    from medre.core.engine.pipeline import PipelineConfig, PipelineRunner
+    from medre.core.events.bus import EventBus
+    from medre.core.events.canonical import (
+        CanonicalEvent,
+        EventMetadata,
+        NativeMessageRef,
+    )
+    from medre.core.planning import FallbackResolver, RelationResolver
+    from medre.core.planning.relation_enricher import RelationEnricher
+    from medre.core.routing import Router
+    from medre.core.storage.sqlite.storage import SQLiteStorage
+
+    target = CanonicalEvent(
+        event_id="tg-target",
+        event_kind=EventKind.MESSAGE_CREATED,
+        schema_version=1,
+        timestamp=datetime.now(timezone.utc),
+        source_adapter="matrix_bridge",
+        source_transport_id="@river:example.org",
+        source_channel_id="!room:example.org",
+        parent_event_id=None,
+        lineage=(),
+        relations=(),
+        payload={"text": "Original body"},
+        metadata=EventMetadata(),
+    )
+    storage = SQLiteStorage(str(tmp_path / "binding.sqlite3"))
+    await storage.initialize()
+    try:
+        runner = PipelineRunner(
+            PipelineConfig(
+                storage=storage,
+                router=Router([]),
+                fallback_resolver=FallbackResolver(),
+                relation_resolver=RelationResolver(storage=storage),
+                adapters={},
+                event_bus=EventBus(),
+            )
+        )
+        admitted = await runner.admit_ingress(target, "live")
+        assert admitted.created
+        await storage.store_native_ref(
+            NativeMessageRef(
+                id="nref-reaction-outbound",
+                event_id="tg-target",
+                adapter=TARGET,
+                native_channel_id=SAMPLE_CHANNEL,
+                native_message_id=REACTION_TARGET_ID,
+                native_thread_id=None,
+                native_relation_id=None,
+                direction="outbound",
+                metadata={},
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        enriched = await RelationEnricher(storage).enrich_for_target(
+            replace_event(message(), relations=(reaction_relation(None),)),
+            target_adapter=TARGET,
+            target_channel=SAMPLE_CHANNEL,
+        )
+        fact = enriched.relations[0].target_fact
+    finally:
+        await storage.close()
+    assert fact is not None and fact.status == "bound"
+    assert fact.native_message_id == REACTION_TARGET_ID
+    return fact
 
 
 def test_capability_declares_native_reactions_shared_by_fake_and_real():
@@ -838,8 +911,12 @@ def test_fake_produces_reaction_events_sharing_the_scheme():
     assert relation.target_native_ref == NativeRef("tg-fake", SAMPLE_CHANNEL, "44")
 
 
-async def test_bound_reaction_represents_the_event_natively(renderer):
-    result = await render(renderer, reaction_event(), target_channel=CHANNEL)
+async def test_bound_reaction_represents_the_event_natively(
+    renderer, bound_reaction_fact
+):
+    result = await render(
+        renderer, reaction_event(fact=bound_reaction_fact), target_channel=CHANNEL
+    )
     assert result.payload == {
         "reaction_native_ref": REACTION_TARGET_ID,
         "reaction_emoji": "👍",
@@ -847,10 +924,12 @@ async def test_bound_reaction_represents_the_event_natively(renderer):
     assert result.fallback_applied is None
 
 
-async def test_strategy_fallback_never_renders_a_native_reaction(renderer):
+async def test_strategy_fallback_never_renders_a_native_reaction(
+    renderer, bound_reaction_fact
+):
     result = await render(
         renderer,
-        reaction_event(),
+        reaction_event(fact=bound_reaction_fact),
         delivery_strategy="fallback_text",
         target_channel=CHANNEL,
     )
@@ -872,14 +951,21 @@ async def test_unresolved_reaction_keeps_the_inline_description(renderer, fact):
     assert result.fallback_applied == "relation_reaction"
 
 
-async def test_reaction_needs_to_be_the_event_only_relation(renderer):
-    paired = reaction_event((reaction_relation(), reaction_relation(key="🔥")))
+async def test_reaction_needs_to_be_the_event_only_relation(
+    renderer, bound_reaction_fact
+):
+    paired = reaction_event(
+        (
+            reaction_relation(bound_reaction_fact),
+            reaction_relation(bound_reaction_fact, key="🔥"),
+        )
+    )
     result = await render(renderer, paired, target_channel=CHANNEL)
     assert "reaction_native_ref" not in result.payload
     assert "reacted 👍" in result.payload["text"]
     threaded = reaction_event(
         (
-            reaction_relation(),
+            reaction_relation(bound_reaction_fact),
             EventRelation(
                 relation_type="thread",
                 target_event_id="earlier",
@@ -893,22 +979,26 @@ async def test_reaction_needs_to_be_the_event_only_relation(renderer):
     assert "reaction_native_ref" not in result.payload
 
 
-async def test_only_reaction_events_render_a_native_reaction(renderer):
+async def test_only_reaction_events_render_a_native_reaction(
+    renderer, bound_reaction_fact
+):
     # An authored message that merely carries a reaction relation keeps its
     # body: a native reaction artifact cannot carry the text too.
     event = replace_event(
         message(),
-        relations=(reaction_relation(),),
+        relations=(reaction_relation(bound_reaction_fact),),
     )
     result = await render(renderer, event, target_channel=CHANNEL)
     assert "reaction_native_ref" not in result.payload
     assert "Hello from Matrix" in result.payload["text"]
 
 
-async def test_control_character_reaction_key_degrades_inline(renderer):
+async def test_control_character_reaction_key_degrades_inline(
+    renderer, bound_reaction_fact
+):
     result = await render(
         renderer,
-        reaction_event((reaction_relation(key="👍\x07"),)),
+        reaction_event((reaction_relation(bound_reaction_fact, key="👍\x07"),)),
         target_channel=CHANNEL,
     )
     assert "reaction_native_ref" not in result.payload
@@ -916,12 +1006,16 @@ async def test_control_character_reaction_key_degrades_inline(renderer):
 
 
 @pytest.mark.parametrize("key", ["+1", "like", "thumbs up"])
-async def test_obvious_non_emoji_reaction_keys_degrade_inline(renderer, key):
+async def test_obvious_non_emoji_reaction_keys_degrade_inline(
+    renderer, bound_reaction_fact, key
+):
     # An all-ASCII key is prose, not an emoji: no reaction emoji carries
     # one, so the key keeps the inline description instead of becoming a
     # wire-refused native reaction.
     result = await render(
-        renderer, reaction_event((reaction_relation(key=key),)), target_channel=CHANNEL
+        renderer,
+        reaction_event((reaction_relation(bound_reaction_fact, key=key),)),
+        target_channel=CHANNEL,
     )
     assert "reaction_native_ref" not in result.payload
     assert f"reacted {key}" in result.payload["text"]
