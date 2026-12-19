@@ -68,7 +68,7 @@ class FakeTelegramAdapter(AdapterContract):
     async def send_typing(self, update: TypingUpdate) -> None:
         """Record the native chat action the real adapter would send."""
         if self.ctx is None:
-            raise AdapterPermanentError("the Telegram fake is stopped")
+            raise AdapterSendError("the Telegram fake is stopped")
         if update.target.adapter_id != self.adapter_id:
             raise AdapterSendError(
                 "the Telegram fake is unavailable for foreign typing targets"
@@ -159,7 +159,7 @@ class FakeTelegramAdapter(AdapterContract):
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         if not self.ctx:
-            raise AdapterPermanentError("the Telegram fake is stopped")
+            raise AdapterSendError("the Telegram fake is stopped")
         # Share the real adapter's destination, payload, body, and reply
         # budget gates so the offline lane refuses the same misrouted or
         # malformed sends.

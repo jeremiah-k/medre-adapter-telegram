@@ -766,10 +766,23 @@ async def test_fake_typing_refuses_an_unconfigured_destination():
 
 
 async def test_fake_typing_stopped_refuses_and_records_nothing():
+    # The stopped fake refuses like the real adapter's unavailable session:
+    # a transient send error, not the permanent subclass.
     fake = FakeTelegramAdapter("tg-fake")
-    with pytest.raises(AdapterPermanentError, match="stopped"):
+    with pytest.raises(AdapterSendError, match="stopped") as refused:
         await fake.send_typing(typing_update(SAMPLE_CHANNEL))
+    assert type(refused.value) is AdapterSendError
     assert fake.sent_typing == []
+
+
+async def test_fake_deliver_stopped_refuses_and_records_nothing():
+    fake = FakeTelegramAdapter("tg-fake")
+    with pytest.raises(AdapterSendError, match="stopped") as refused:
+        await fake.deliver(
+            RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "hi"})
+        )
+    assert type(refused.value) is AdapterSendError
+    assert fake.sent_reactions == []
 
 
 async def test_fake_typing_refuses_a_foreign_adapter_target():
