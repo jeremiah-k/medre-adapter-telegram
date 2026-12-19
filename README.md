@@ -68,6 +68,12 @@ transports see the correction. Incoming edits from other transports
 render as readable `[edit of: ...]` text, because the adapter cannot
 rewrite an existing Telegram message in place.
 
+Forum-topic routes name `CHAT_ID/TOPIC_ID`, while Telegram identifies
+each message by its bare chat, so core binds no native target on a
+topic route: replies and reactions degrade there to the inline forms
+described above, and an incoming edit fallback from another transport
+is suppressed instead of rendered.
+
 Deletes and attachments are outside this release.
 
 A message from Matrix can appear as `[MA] River: See you at six`. Add an
