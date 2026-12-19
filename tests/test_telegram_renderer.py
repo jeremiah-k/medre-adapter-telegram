@@ -17,6 +17,7 @@ replies keep the readable inline fallback.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -24,7 +25,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from medre.core.contracts import AdapterContext, AdapterPermanentError
+from medre.core.contracts import AdapterContext, AdapterPermanentError, AdapterSendError
 from medre.core.events import (
     CanonicalEvent,
     EventKind,
@@ -573,6 +574,24 @@ def test_fake_instances_of_one_adapter_continue_one_id_namespace():
     assert seeded.event_id != replayed.event_id
 
 
+async def test_fake_deliver_records_and_accepts_native_reaction_payloads():
+    fake = await started_fake()
+    try:
+        handoff = await fake.deliver(
+            RenderingResult(
+                "src",
+                "tg-fake",
+                SAMPLE_CHANNEL,
+                {"reaction_native_ref": "77", "reaction_emoji": "👍"},
+            )
+        )
+        assert handoff.native_message_id is None
+        assert handoff.metadata == {"telegram": {"reaction_applied": True}}
+        assert fake.sent_reactions == [(int(SAMPLE_CHANNEL), None, 77, "👍")]
+    finally:
+        await fake.stop()
+
+
 async def test_fake_deliver_shares_the_real_payload_contract():
     fake = await started_fake()
     try:
@@ -614,6 +633,299 @@ async def test_fake_deliver_splits_topic_addresses_like_the_real_adapter():
         assert plain.native_thread_id is None
     finally:
         await fake.stop()
+
+
+# ---------------------------------------------------------------------------
+# Transient typing port
+# ---------------------------------------------------------------------------
+
+
+def typing_update(channel: str, *, typing: bool = True):
+    from medre.core.contracts.typing import TypingTarget, TypingUpdate
+
+    # A zero timeout is the core-side clear; a positive timeout carries the
+    # desired indicator lifetime.
+    return TypingUpdate(TypingTarget("tg-fake", channel), 30.0 if typing else 0.0)
+
+
+async def test_fake_typing_records_the_native_chat_action():
+    fake = await started_fake()
+    try:
+        await fake.send_typing(typing_update(SAMPLE_CHANNEL))
+        assert fake.sent_typing == [(int(SAMPLE_CHANNEL), None)]
+        await fake.send_typing(typing_update(f"{SAMPLE_CHANNEL}/7"))
+        assert fake.sent_typing[-1] == (int(SAMPLE_CHANNEL), 7)
+    finally:
+        await fake.stop()
+
+
+async def test_fake_typing_stopped_refuses_and_records_nothing():
+    fake = FakeTelegramAdapter("tg-fake")
+    with pytest.raises(AdapterPermanentError, match="stopped"):
+        await fake.send_typing(typing_update(SAMPLE_CHANNEL))
+    assert fake.sent_typing == []
+
+
+async def test_fake_typing_refuses_a_foreign_adapter_target():
+    fake = await started_fake()
+    try:
+        from medre.core.contracts.typing import TypingTarget, TypingUpdate
+
+        with pytest.raises(AdapterSendError, match="unavailable"):
+            await fake.send_typing(
+                TypingUpdate(TypingTarget("other-bridge", SAMPLE_CHANNEL), 30.0)
+            )
+        assert fake.sent_typing == []
+    finally:
+        await fake.stop()
+
+
+async def test_fake_typing_refuses_an_unparsable_destination():
+    fake = await started_fake()
+    try:
+        with pytest.raises(AdapterPermanentError, match="chat or topic"):
+            await fake.send_typing(typing_update("not-an-address"))
+        assert fake.sent_typing == []
+    finally:
+        await fake.stop()
+
+
+def test_capability_declares_the_transient_typing_port():
+    assert CAPABILITIES.typing is True
+
+
+# ---------------------------------------------------------------------------
+# Native reactions
+# ---------------------------------------------------------------------------
+
+REACTION_TARGET_ID = "77"
+REACTION_BOUND_FACT = RelationTargetFact(
+    status="bound",
+    adapter=TARGET,
+    native_channel_id=SAMPLE_CHANNEL,
+    native_message_id=REACTION_TARGET_ID,
+    direction="outbound",
+)
+
+
+def reaction_relation(
+    fact: RelationTargetFact | None = REACTION_BOUND_FACT, key: str = "👍"
+) -> EventRelation:
+    return EventRelation(
+        relation_type="reaction",
+        target_event_id="tg-target",
+        target_native_ref=NativeRef(TARGET, SAMPLE_CHANNEL, REACTION_TARGET_ID),
+        key=key,
+        fallback_text=None,
+        metadata={},
+        target_fact=fact,
+    )
+
+
+def reaction_event(relations: tuple[EventRelation, ...] | None = None):
+    return replace_event(
+        message(),
+        event_kind=EventKind.MESSAGE_REACTED,
+        payload={"text": ""},
+        relations=(reaction_relation(),) if relations is None else relations,
+    )
+
+
+def test_capability_declares_native_reactions_shared_by_fake_and_real():
+    assert CAPABILITIES.reactions == "native"
+
+
+# ---------------------------------------------------------------------------
+# Edited identity
+# ---------------------------------------------------------------------------
+
+
+def test_capability_declares_fallback_edits():
+    # Telegram users edit natively and the bridge observes the edit, but
+    # the adapter cannot rewrite a Telegram message in place, so inbound
+    # edits from other transports render as readable text.
+    assert CAPABILITIES.edits == "fallback"
+
+
+def test_edit_event_ids_are_deterministic_per_edit_instance():
+    from medre.adapters.telegram.events import edit_event_id
+
+    edited_at = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+    first = edit_event_id(
+        "tg-bridge",
+        chat_id=SAMPLE_CHANNEL,
+        message_id="31",
+        edited_at=edited_at,
+        text="Corrected text",
+    )
+    replayed = edit_event_id(
+        "tg-bridge",
+        chat_id=SAMPLE_CHANNEL,
+        message_id="31",
+        edited_at=edited_at,
+        text="Corrected text",
+    )
+    assert first == replayed
+    digest = hashlib.sha256(b"Corrected text").hexdigest()[:8]
+    assert first == (
+        f"telegram:tg-bridge:{SAMPLE_CHANNEL}:31:edit:"
+        f"{int(edited_at.timestamp())}:{digest}"
+    )
+    distinct_body = edit_event_id(
+        "tg-bridge",
+        chat_id=SAMPLE_CHANNEL,
+        message_id="31",
+        edited_at=edited_at,
+        text="Different body",
+    )
+    assert distinct_body != first
+    other_message = edit_event_id(
+        "tg-bridge",
+        chat_id=SAMPLE_CHANNEL,
+        message_id="32",
+        edited_at=edited_at,
+        text="Corrected text",
+    )
+    assert other_message != first
+
+
+def test_edit_event_carries_a_typed_relation_and_no_native_ref():
+    from medre.adapters.telegram.events import edit_event
+
+    edited_at = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+    event = edit_event(
+        "tg-bridge",
+        chat_id=SAMPLE_CHANNEL,
+        thread_id=None,
+        message_id="31",
+        text="Corrected text",
+        edited_at=edited_at,
+        author_id="21",
+        author_name="Example sender",
+    )
+    assert event.event_kind == EventKind.MESSAGE_EDITED
+    # The edit instance mints no native ref of its own: the original
+    # message's ID must keep binding uniquely to the original event.
+    assert event.source_native_ref is None
+    assert event.payload == {"text": "Corrected text"}
+    assert len(event.relations) == 1
+    relation = event.relations[0]
+    assert relation.relation_type == "edit"
+    assert relation.target_event_id is None
+    assert relation.target_fact is None
+    assert relation.target_native_ref == NativeRef("tg-bridge", SAMPLE_CHANNEL, "31")
+
+
+def test_fake_produces_edit_events_sharing_the_scheme():
+    fake = FakeTelegramAdapter("tg-fake")
+    event = fake.make_edit_event(target_native_id="44", text="Rewritten body")
+    assert event.event_kind == EventKind.MESSAGE_EDITED
+    assert event.event_id.startswith(f"telegram:tg-fake:{SAMPLE_CHANNEL}:44:edit:")
+    relation = event.relations[0]
+    assert relation.relation_type == "edit"
+    assert relation.target_native_ref == NativeRef("tg-fake", SAMPLE_CHANNEL, "44")
+
+
+def test_fake_produces_reaction_events_sharing_the_scheme():
+    fake = FakeTelegramAdapter("tg-fake")
+    event = fake.make_reaction_event(target_native_id="44", emoji="👍")
+    assert event.event_kind == EventKind.MESSAGE_REACTED
+    assert event.event_id == f"telegram:tg-fake:{SAMPLE_CHANNEL}:44:reaction:2:👍"
+    assert event.source_native_ref is None
+    relation = event.relations[0]
+    assert relation.relation_type == "reaction"
+    assert relation.key == "👍"
+    assert relation.target_native_ref == NativeRef("tg-fake", SAMPLE_CHANNEL, "44")
+
+
+async def test_bound_reaction_represents_the_event_natively(renderer):
+    result = await render(renderer, reaction_event(), target_channel=CHANNEL)
+    assert result.payload == {
+        "reaction_native_ref": REACTION_TARGET_ID,
+        "reaction_emoji": "👍",
+    }
+    assert result.fallback_applied is None
+
+
+async def test_strategy_fallback_never_renders_a_native_reaction(renderer):
+    result = await render(
+        renderer,
+        reaction_event(),
+        delivery_strategy="fallback_text",
+        target_channel=CHANNEL,
+    )
+    assert "reaction_native_ref" not in result.payload
+    assert "reacted 👍" in result.payload["text"]
+    assert result.fallback_applied == "strategy_fallback_text"
+
+
+@pytest.mark.parametrize(
+    "fact",
+    [OUT_OF_SCOPE_FACT, None, WRONG_ADAPTER_FACT, WRONG_CHAT_FACT, MALFORMED_ID_FACT],
+)
+async def test_unresolved_reaction_keeps_the_inline_description(renderer, fact):
+    result = await render(
+        renderer, reaction_event((reaction_relation(fact),)), target_channel=CHANNEL
+    )
+    assert "reaction_native_ref" not in result.payload
+    assert "reacted 👍" in result.payload["text"]
+    assert result.fallback_applied == "relation_reaction"
+
+
+async def test_reaction_needs_to_be_the_event_only_relation(renderer):
+    paired = reaction_event((reaction_relation(), reaction_relation(key="🔥")))
+    result = await render(renderer, paired, target_channel=CHANNEL)
+    assert "reaction_native_ref" not in result.payload
+    assert "reacted 👍" in result.payload["text"]
+    threaded = reaction_event(
+        (
+            reaction_relation(),
+            EventRelation(
+                relation_type="thread",
+                target_event_id="earlier",
+                target_native_ref=None,
+                key=None,
+                fallback_text="Earlier topic",
+            ),
+        )
+    )
+    result = await render(renderer, threaded, target_channel=CHANNEL)
+    assert "reaction_native_ref" not in result.payload
+
+
+async def test_only_reaction_events_render_a_native_reaction(renderer):
+    # An authored message that merely carries a reaction relation keeps its
+    # body: a native reaction artifact cannot carry the text too.
+    event = replace_event(
+        message(),
+        relations=(reaction_relation(),),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "reaction_native_ref" not in result.payload
+    assert "Hello from Matrix" in result.payload["text"]
+
+
+async def test_control_character_reaction_key_degrades_inline(renderer):
+    result = await render(
+        renderer,
+        reaction_event((reaction_relation(key="👍\x07"),)),
+        target_channel=CHANNEL,
+    )
+    assert "reaction_native_ref" not in result.payload
+    assert "reacted" in result.payload["text"]
+
+
+@pytest.mark.parametrize("key", ["+1", "like", "thumbs up"])
+async def test_obvious_non_emoji_reaction_keys_degrade_inline(renderer, key):
+    # An all-ASCII key is prose, not an emoji: no reaction emoji carries
+    # one, so the key keeps the inline description instead of becoming a
+    # wire-refused native reaction.
+    result = await render(
+        renderer, reaction_event((reaction_relation(key=key),)), target_channel=CHANNEL
+    )
+    assert "reaction_native_ref" not in result.payload
+    assert f"reacted {key}" in result.payload["text"]
+    assert result.fallback_applied == "relation_reaction"
 
 
 async def test_fake_produced_ids_round_trip_as_native_reply_targets(renderer):

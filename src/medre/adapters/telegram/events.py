@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from datetime import datetime
+from hashlib import sha256
 
 from medre.adapters.metadata import current_namespace, versioned_namespace
 from medre.core.events.canonical import CanonicalEvent, EventRelation, NativeRef
@@ -78,6 +79,166 @@ def message_event(
             )
         ),
         source_native_ref=NativeRef(adapter_id, chat_id, message_id, thread_id),
+    )
+
+
+def edit_event_id(
+    adapter_id: str,
+    *,
+    chat_id: str,
+    message_id: str,
+    edited_at: datetime,
+    text: str,
+) -> str:
+    """Name one edit instance in the chat-scoped message namespace.
+
+    Telegram reuses the message ID for every edit and supplies no edit
+    identity of its own, so the scheme derives one: the message-scoped base
+    ID, the edit epoch second, and a short content hash of the edited body.
+    The same edit redelivered maps to the same canonical ID; distinct bodies
+    edited within the same second stay distinct, and identical content in
+    the same second is the same edit fact and dedupes.
+    """
+    epoch = int(edited_at.timestamp())
+    digest = sha256(text.encode("utf-8")).hexdigest()[:8]
+    return f"telegram:{adapter_id}:{chat_id}:{message_id}:edit:{epoch}:{digest}"
+
+
+def edit_event(
+    adapter_id: str,
+    *,
+    chat_id: str,
+    thread_id: str | None,
+    message_id: str,
+    text: str,
+    edited_at: datetime,
+    author_id: str,
+    author_name: str,
+) -> CanonicalEvent:
+    """Build the canonical edit event for one edited Telegram message.
+
+    The event references the original message through its native ref and
+    mints no native ref of its own: the original message's ID must keep
+    binding uniquely to the original canonical event, and nothing in the
+    Bot API can address an edit instance natively.
+    """
+    address = chat_id if thread_id is None else f"{chat_id}/{thread_id}"
+    return CanonicalEvent(
+        event_id=edit_event_id(
+            adapter_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            edited_at=edited_at,
+            text=text,
+        ),
+        event_kind=EventKind.MESSAGE_EDITED,
+        schema_version=1,
+        timestamp=edited_at,
+        source_adapter=adapter_id,
+        source_transport_id="telegram",
+        source_channel_id=address,
+        parent_event_id=None,
+        lineage=(),
+        relations=(
+            EventRelation(
+                relation_type="edit",
+                target_event_id=None,
+                target_native_ref=NativeRef(adapter_id, chat_id, message_id),
+                key=None,
+                fallback_text=None,
+            ),
+        ),
+        payload={"text": text},
+        metadata=EventMetadata(
+            native=NativeMetadata(
+                data={
+                    "telegram": {
+                        "schema_version": 1,
+                        "author_id": author_id,
+                        "author_name": author_name,
+                        "edit_epoch_seconds": int(edited_at.timestamp()),
+                    }
+                }
+            )
+        ),
+        source_native_ref=None,
+    )
+
+
+def reaction_event_id(
+    adapter_id: str,
+    *,
+    chat_id: str,
+    message_id: str,
+    actor_id: str,
+    emoji: str,
+) -> str:
+    """Name one reaction fact: who reacted with what to which message.
+
+    Telegram assigns no identity to a reaction, so the scheme derives one
+    from the reaction fact itself. The same update redelivered maps to the
+    same canonical ID, and a removed-then-repeated reaction maps to the
+    fact it re-asserts.
+    """
+    return f"telegram:{adapter_id}:{chat_id}:{message_id}:reaction:{actor_id}:{emoji}"
+
+
+def reaction_event(
+    adapter_id: str,
+    *,
+    chat_id: str,
+    message_id: str,
+    emoji: str,
+    timestamp: datetime,
+    actor_id: str,
+    actor_name: str,
+) -> CanonicalEvent:
+    """Build the canonical reaction event for one emoji reaction fact.
+
+    The reacted message is referenced through its native ref, and the event
+    mints no native ref of its own: the message's ID must keep binding
+    uniquely to the message event, and nothing in the Bot API can address a
+    reaction instance. A reaction carries no body text; the exact canonical
+    key is the reaction's whole content.
+    """
+    return CanonicalEvent(
+        event_id=reaction_event_id(
+            adapter_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            actor_id=actor_id,
+            emoji=emoji,
+        ),
+        event_kind=EventKind.MESSAGE_REACTED,
+        schema_version=1,
+        timestamp=timestamp,
+        source_adapter=adapter_id,
+        source_transport_id="telegram",
+        source_channel_id=chat_id,
+        parent_event_id=None,
+        lineage=(),
+        relations=(
+            EventRelation(
+                relation_type="reaction",
+                target_event_id=None,
+                target_native_ref=NativeRef(adapter_id, chat_id, message_id),
+                key=emoji,
+                fallback_text=None,
+            ),
+        ),
+        payload={"text": ""},
+        metadata=EventMetadata(
+            native=NativeMetadata(
+                data={
+                    "telegram": {
+                        "schema_version": 1,
+                        "author_id": actor_id,
+                        "author_name": actor_name,
+                    }
+                }
+            )
+        ),
+        source_native_ref=None,
     )
 
 

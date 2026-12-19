@@ -11,6 +11,7 @@ from medre.core.contracts import (
     AdapterSendError,
     DuplicateEventError,
 )
+from medre.core.contracts.typing import TypingTarget, TypingUpdate
 from medre.core.events.canonical import NativeRef
 from medre.core.ingress.types import AdmissionResult
 from medre.core.rendering.renderer import RenderingResult
@@ -34,6 +35,8 @@ def bot(monkeypatch):
         get_webhook_info=AsyncMock(return_value=SimpleNamespace(url="")),
         get_updates=AsyncMock(side_effect=lambda **_: None),
         send_message=AsyncMock(),
+        send_chat_action=AsyncMock(),
+        set_message_reaction=AsyncMock(),
         session=SimpleNamespace(close=AsyncMock()),
     )
     monkeypatch.setattr(session, "Bot", lambda _token: fake)
@@ -61,18 +64,25 @@ def update(
     kind="supergroup",
     reply_to=None,
     external_reply=None,
+    edited=False,
+    text="Example text",
+    message_id=None,
+    edited_at=None,
 ):
     from aiogram.types import Update
 
+    date = int(datetime.now(UTC).timestamp()) if edited_at is None else edited_at
     message = {
-        "message_id": update_id,
+        "message_id": update_id if message_id is None else message_id,
         "chat": {"id": chat, "type": kind},
-        "date": int(datetime.now(UTC).timestamp()),
+        "date": date,
         "from": {"id": sender, "is_bot": bot, "first_name": "Example sender"},
-        "text": "Example text",
+        "text": text,
         "is_topic_message": topic is not None,
         "message_thread_id": topic,
     }
+    if edited:
+        message["edit_date"] = date
     if reply_to is not None:
         message["reply_to_message"] = {
             "message_id": reply_to,
@@ -95,7 +105,239 @@ def update(
             "chat": {"id": chat, "type": kind},
             "message_id": external_reply,
         }
-    return Update.model_validate({"update_id": update_id, "message": message})
+    key = "edited_message" if edited else "message"
+    return Update.model_validate({"update_id": update_id, key: message})
+
+
+def reaction_update(
+    update_id,
+    *,
+    chat=CHAT,
+    message_id=31,
+    actor=21,
+    new=("👍",),
+    old=(),
+    user=True,
+    actor_chat_title=None,
+):
+    from aiogram.types import Update
+
+    def entry(spec):
+        if spec == "custom":
+            return {"type": "custom_emoji", "custom_emoji_id": "456"}
+        return {"type": "emoji", "emoji": spec}
+
+    payload = {
+        "chat": {"id": chat, "type": "supergroup"},
+        "message_id": message_id,
+        "date": int(datetime.now(UTC).timestamp()),
+        "old_reaction": [entry(spec) for spec in old],
+        "new_reaction": [entry(spec) for spec in new],
+    }
+    if actor_chat_title is not None:
+        payload["actor_chat"] = {
+            "id": -1009999,
+            "type": "supergroup",
+            "title": actor_chat_title,
+        }
+    elif user:
+        payload["user"] = {"id": actor, "is_bot": False, "first_name": "Reactor"}
+    return Update.model_validate({"update_id": update_id, "message_reaction": payload})
+
+
+async def admit_updates(bot, *updates, allowlist=(ADDRESS,)):
+    """Poll one batch through the real session into the admission sink."""
+    from medre.core.ingress.types import AdmissionResult
+
+    blocked = asyncio.Event()
+    admitted = []
+
+    async def poll(*, timeout, **_):
+        if timeout == 1:
+            return list(updates)
+        blocked.set()
+        await asyncio.Event().wait()
+
+    bot.get_updates.side_effect = poll
+
+    async def admit(event, provenance, *, attachment=None):
+        admitted.append(event)
+        return AdmissionResult(event.event_id, True, provenance, "pending")
+
+    adapter = TelegramAdapter(
+        TelegramConfig("telegram_bridge", allowlist, "example-secret")
+    )
+    await adapter.start(context(admit_inbound=admit))
+    try:
+        async with asyncio.timeout(4):
+            await blocked.wait()
+    finally:
+        await adapter.stop()
+    return admitted
+
+
+async def test_inbound_edit_carries_distinct_edit_identity(bot):
+    import hashlib
+
+    admitted = await admit_updates(bot, update(31, edited=True, text="Corrected"))
+    assert len(admitted) == 1
+    event = admitted[0]
+    digest = hashlib.sha256(b"Corrected").hexdigest()[:8]
+    epoch = event.timestamp.timestamp()
+    assert event.event_id == (
+        f"telegram:telegram_bridge:{CHAT}:31:edit:{int(epoch)}:{digest}"
+    )
+    assert event.event_kind == "message.edited"
+    assert event.payload == {"text": "Corrected"}
+    assert event.source_native_ref is None
+    assert event.source_channel_id == ADDRESS
+    assert len(event.relations) == 1
+    relation = event.relations[0]
+    assert relation.relation_type == "edit"
+    assert relation.target_event_id is None
+    assert relation.target_fact is None
+    assert relation.target_native_ref == NativeRef(
+        "telegram_bridge", str(CHAT), "31", None
+    )
+
+
+async def test_redelivered_edits_map_to_one_event_id(bot):
+    first = await admit_updates(bot, update(31, edited=True, text="Corrected"))
+    replay = await admit_updates(bot, update(31, edited=True, text="Corrected"))
+    assert len(first) == len(replay) == 1
+    assert first[0].event_id == replay[0].event_id
+
+
+async def test_same_second_edits_of_one_message_stay_distinct(bot):
+    import hashlib
+
+    second = int(datetime.now(UTC).timestamp())
+    admitted = await admit_updates(
+        bot,
+        update(61, edited=True, text="Corrected", message_id=31, edited_at=second),
+        update(62, edited=True, text="Other", message_id=31, edited_at=second),
+    )
+    assert len(admitted) == 2
+    # Both edits describe the same message in the same epoch second: the
+    # body hash keeps their derived identities distinct.
+    for event, body in zip(admitted, ("Corrected", "Other"), strict=True):
+        digest = hashlib.sha256(body.encode()).hexdigest()[:8]
+        assert event.event_id == (
+            f"telegram:telegram_bridge:{CHAT}:31:edit:{second}:{digest}"
+        )
+        assert event.relations[0].target_native_ref == NativeRef(
+            "telegram_bridge", str(CHAT), "31", None
+        )
+
+
+async def test_edit_gates_drop_unrepresentable_updates(bot):
+    admitted = await admit_updates(
+        bot,
+        update(33, edited=True, text=""),
+        update(34, edited=True, sender=99),
+        update(35, edited=True, chat=CHAT + 1),
+    )
+    assert admitted == []
+
+
+async def test_inbound_emoji_reactions_become_canonical_reaction_events(bot):
+    admitted = await admit_updates(
+        bot,
+        reaction_update(41, message_id=31, new=("👍", "🔥")),
+        allowlist=(PLAIN,),
+    )
+    assert len(admitted) == 2
+    for event, emoji in zip(admitted, ("👍", "🔥"), strict=True):
+        assert event.event_kind == "message.reacted"
+        assert event.event_id == (
+            f"telegram:telegram_bridge:{CHAT}:31:reaction:21:{emoji}"
+        )
+        assert event.payload == {"text": ""}
+        assert event.source_native_ref is None
+        # A reaction update names only the chat: Telegram carries no topic
+        # identity for reactions, so the channel stays bare.
+        assert event.source_channel_id == str(CHAT)
+        assert len(event.relations) == 1
+        relation = event.relations[0]
+        assert relation.relation_type == "reaction"
+        assert relation.key == emoji
+        assert relation.target_event_id is None
+        assert relation.target_fact is None
+        assert relation.target_native_ref == NativeRef(
+            "telegram_bridge", str(CHAT), "31", None
+        )
+    actor = admitted[0].metadata.native.data["telegram"]
+    assert actor["author_id"] == "21"
+
+
+async def test_reaction_subscription_requests_the_reaction_update_type(bot):
+    blocked = asyncio.Event()
+
+    async def poll(*, timeout, **_):
+        if timeout == 1:
+            return []
+        blocked.set()
+        await asyncio.Event().wait()
+
+    bot.get_updates.side_effect = poll
+    adapter = TelegramAdapter(
+        TelegramConfig("telegram_bridge", (ADDRESS,), "example-secret")
+    )
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        request = bot.get_updates.await_args_list[0]
+        assert request.kwargs["allowed_updates"] == [
+            "message",
+            "edited_message",
+            "message_reaction",
+        ]
+    finally:
+        await adapter.stop()
+
+
+async def test_reaction_decodes_skip_unrepresentable_and_removed_entries(bot):
+    admitted = await admit_updates(
+        bot,
+        reaction_update(41, new=("👍", "custom"), old=()),
+        reaction_update(42, new=(), old=("🔥",)),
+        # A malformed or prose-shaped key never enters canonical state.
+        reaction_update(43, message_id=32, new=("👍", "\x07", "like", "x" * 65)),
+        allowlist=(PLAIN,),
+    )
+    assert len(admitted) == 2
+    assert [event.relations[0].key for event in admitted] == ["👍", "👍"]
+
+
+async def test_reactions_admit_only_bare_chat_routes_and_known_actors(bot):
+    admitted = await admit_updates(
+        bot,
+        reaction_update(41),
+        reaction_update(42, user=False),
+        allowlist=(ADDRESS,),
+    )
+    # A topic-only route cannot scope a reaction (the update carries no
+    # topic), and an update with neither actor form stays undecoded.
+    assert admitted == []
+    attributed = await admit_updates(
+        bot,
+        reaction_update(43, user=False, actor_chat_title="Workshop crew"),
+        allowlist=(PLAIN,),
+    )
+    assert len(attributed) == 1
+    actor = attributed[0].metadata.native.data["telegram"]
+    assert actor["author_id"] == "-1009999"
+    assert actor["author_name"] == "Workshop crew"
+
+
+async def test_redelivered_reactions_map_to_one_event_id(bot):
+    first = await admit_updates(
+        bot, reaction_update(41, message_id=31), allowlist=(PLAIN,)
+    )
+    replay = await admit_updates(
+        bot, reaction_update(41, message_id=31), allowlist=(PLAIN,)
+    )
+    assert len(first) == len(replay) == 1
+    assert first[0].event_id == replay[0].event_id
 
 
 async def test_poll_receipts_confirm_only_admitted_prefix_and_reset_idle_offset(bot):
@@ -146,7 +388,11 @@ async def test_poll_receipts_confirm_only_admitted_prefix_and_reset_idle_offset(
         assert admitted == ["8", "8", "9"]
         requests = bot.get_updates.await_args_list
         assert [call.kwargs["offset"] for call in requests] == [None, 8, 12, None]
-        assert all(call.kwargs["allowed_updates"] == ["message"] for call in requests)
+        assert all(
+            call.kwargs["allowed_updates"]
+            == ["message", "edited_message", "message_reaction"]
+            for call in requests
+        )
         assert all(
             call.kwargs["request_timeout"] > call.kwargs["timeout"] for call in requests
         )
@@ -371,7 +617,8 @@ async def test_bot_api_over_http_preserves_poll_offset_and_topic(monkeypatch):
             assert admitted == ["21", "22", "22"]
             assert [poll.get("offset") for poll in poll_requests] == [None, "22", "23"]
             assert all(
-                json.loads(poll["allowed_updates"]) == ["message"]
+                json.loads(poll["allowed_updates"])
+                == ["message", "edited_message", "message_reaction"]
                 for poll in poll_requests
             )
 
@@ -1011,6 +1258,352 @@ async def test_bot_api_wire_carries_reply_parameters(monkeypatch):
                 "message_id": 77,
             }
             assert send_requests[0]["message_thread_id"] == str(TOPIC)
+        finally:
+            close_poll.set()
+            await adapter.stop()
+    finally:
+        await runner.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Native reaction payload contract and send path
+# ---------------------------------------------------------------------------
+
+
+def reaction_result(payload):
+    return RenderingResult("source", "telegram_bridge", ADDRESS, payload)
+
+
+async def test_deliver_rejects_malformed_reaction_payloads(bot):
+    adapter = start_reply_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        for payload in (
+            {"reaction_native_ref": "77"},
+            {"reaction_emoji": "👍"},
+            {"text": "hi", "reaction_native_ref": "77", "reaction_emoji": "👍"},
+            {"reaction_native_ref": "not-a-message-id", "reaction_emoji": "👍"},
+            {"reaction_native_ref": "077", "reaction_emoji": "👍"},
+            {"reaction_native_ref": "0", "reaction_emoji": "👍"},
+            {"reaction_native_ref": 77, "reaction_emoji": "👍"},
+            {"reaction_native_ref": "77", "reaction_emoji": 77},
+            {"reaction_native_ref": "77", "reaction_emoji": ""},
+            {"reaction_native_ref": "77", "reaction_emoji": "👍\x07"},
+        ):
+            with pytest.raises(AdapterPermanentError, match="reaction"):
+                await adapter.deliver(reaction_result(payload))
+        with pytest.raises(AdapterPermanentError, match="unexpected"):
+            await adapter.deliver(
+                reaction_result({"text": "hi", "bogus": True, "reaction_emoji": "👍"})
+            )
+        bot.send_message.assert_not_called()
+        bot.set_message_reaction.assert_not_called()
+    finally:
+        await adapter.stop()
+
+
+async def test_deliver_sets_the_bound_reaction(bot):
+    from aiogram.types import ReactionTypeEmoji
+
+    adapter = start_reply_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        handoff = await adapter.deliver(
+            reaction_result({"reaction_native_ref": "77", "reaction_emoji": "👍"})
+        )
+        call = bot.set_message_reaction.await_args
+        assert call.args == (CHAT, 77)
+        assert call.kwargs["reaction"] == [ReactionTypeEmoji(emoji="👍")]
+        assert handoff.native_message_id is None
+        assert handoff.native_channel_id == str(CHAT)
+        assert handoff.native_thread_id is None
+        assert handoff.confirmation_level == "remote_service"
+        assert handoff.metadata == {"telegram": {"reaction_applied": True}}
+    finally:
+        await adapter.stop()
+
+
+async def test_reaction_refusal_is_terminal_without_text_noise(bot):
+    from aiogram.exceptions import TelegramBadRequest
+
+    bot.set_message_reaction.side_effect = TelegramBadRequest(
+        method=None, message="Bad Request: REACTION_EMOJI_INVALID"
+    )
+    adapter = start_reply_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        with pytest.raises(AdapterPermanentError, match="rejected the reaction"):
+            await adapter.deliver(
+                reaction_result({"reaction_native_ref": "77", "reaction_emoji": "🙅"})
+            )
+        bot.send_message.assert_not_called()
+    finally:
+        await adapter.stop()
+
+
+async def test_reaction_crosses_the_bot_api_wire(monkeypatch):
+    import json
+
+    from aiogram import Bot
+    from aiogram.client.session.aiohttp import AiohttpSession
+    from aiogram.client.telegram import TelegramAPIServer
+    from aiohttp import web
+
+    from medre.adapters.telegram import session
+
+    reaction_requests = []
+    close_poll = asyncio.Event()
+
+    async def endpoint(request):
+        method = request.match_info["method"].lower()
+        data = await request.post()
+        if method == "getme":
+            result = {
+                "id": 99,
+                "is_bot": True,
+                "first_name": "Fixture",
+                "can_join_groups": True,
+                "can_read_all_group_messages": True,
+                "supports_guest_queries": False,
+                "supports_inline_queries": False,
+                "needs_inline_query_location": False,
+                "can_connect_to_business": False,
+                "has_main_web_app": False,
+                "has_topics_enabled": False,
+                "allows_users_to_create_topics": False,
+                "has_topic_sidebar": False,
+                "can_manage_bots": False,
+                "supports_join_request_queries": False,
+            }
+        elif method == "getwebhookinfo":
+            result = {
+                "url": "",
+                "has_custom_certificate": False,
+                "pending_update_count": 0,
+            }
+        elif method == "getupdates":
+            if data.get("offset") is None:
+                result = []
+            else:
+                await close_poll.wait()
+                result = []
+        elif method == "setmessagereaction":
+            reaction_requests.append(dict(data))
+            result = True
+        else:
+            raise web.HTTPNotFound()
+        return web.json_response({"ok": True, "result": result})
+
+    server = web.Application()
+    server.router.add_post("/bot{token}/{method}", endpoint)
+    runner = web.AppRunner(server, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        api = TelegramAPIServer.from_base(f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(
+            session, "Bot", lambda token: Bot(token, session=AiohttpSession(api=api))
+        )
+        adapter = TelegramAdapter(
+            TelegramConfig("telegram_bridge", (ADDRESS,), "99:loopback-fixture")
+        )
+        await adapter.start(context(admit_inbound=AsyncMock()))
+        try:
+            await adapter.deliver(
+                reaction_result({"reaction_native_ref": "77", "reaction_emoji": "👍"})
+            )
+            assert reaction_requests[0]["chat_id"] == str(CHAT)
+            assert reaction_requests[0]["message_id"] == "77"
+            assert json.loads(reaction_requests[0]["reaction"]) == [
+                {"type": "emoji", "emoji": "👍"}
+            ]
+        finally:
+            close_poll.set()
+            await adapter.stop()
+    finally:
+        await runner.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Transient typing port
+# ---------------------------------------------------------------------------
+
+
+def start_typing_adapter(bot):
+    async def poll(*, timeout, **_):
+        if timeout == 1:
+            return []
+        await asyncio.Event().wait()
+
+    bot.get_updates.side_effect = poll
+    return TelegramAdapter(
+        TelegramConfig("telegram_bridge", (ADDRESS, PLAIN), "fixture")
+    )
+
+
+async def test_send_typing_ports_the_target_to_a_chat_action(bot):
+    adapter = start_typing_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        await adapter.send_typing(
+            TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+        )
+        call = bot.send_chat_action.await_args
+        assert call.args == (CHAT, "typing")
+        assert call.kwargs["message_thread_id"] == TOPIC
+        await adapter.send_typing(
+            TypingUpdate(TypingTarget("telegram_bridge", PLAIN), 30.0)
+        )
+        assert (
+            bot.send_chat_action.await_args_list[-1].kwargs["message_thread_id"] is None
+        )
+        # A zero timeout is a clear; Telegram has no explicit stop for the
+        # indicator, so the adapter makes no network call at all.
+        await adapter.send_typing(
+            TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 0.0)
+        )
+        assert bot.send_chat_action.await_count == 2
+    finally:
+        await adapter.stop()
+
+
+async def test_send_typing_refuses_mismatched_or_unavailable_sessions(bot):
+    adapter = TelegramAdapter(
+        TelegramConfig("telegram_bridge", (ADDRESS,), "example-secret")
+    )
+    with pytest.raises(AdapterSendError, match="unavailable"):
+        await adapter.send_typing(
+            TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+        )
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        with pytest.raises(AdapterSendError, match="unavailable"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("other-bridge", ADDRESS), 30.0)
+            )
+        with pytest.raises(AdapterPermanentError, match="allowed chat or topic"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("telegram_bridge", str(CHAT + 1)), 30.0)
+            )
+        bot.send_chat_action.assert_not_called()
+    finally:
+        await adapter.stop()
+
+
+async def test_send_typing_maps_sdk_failures_without_leaking_secrets(bot):
+    from aiogram.exceptions import (
+        TelegramBadRequest,
+        TelegramForbiddenError,
+        TelegramRetryAfter,
+    )
+    from aiogram.methods import SendChatAction
+
+    adapter = start_typing_adapter(bot)
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        bot.send_chat_action.side_effect = TelegramRetryAfter(
+            SendChatAction(chat_id=CHAT, action="typing"), "example-secret", 7
+        )
+        with pytest.raises(AdapterSendError) as limited:
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+            )
+        assert limited.value.retry_after_seconds == 7
+        assert "example-secret" not in str(limited.value)
+
+        bot.send_chat_action.side_effect = TelegramForbiddenError(
+            SendChatAction(chat_id=CHAT, action="typing"), "example-secret"
+        )
+        with pytest.raises(AdapterPermanentError, match="typing indicator"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+            )
+        assert "example-secret" not in str(limited.value)
+        bot.send_chat_action.side_effect = TelegramBadRequest(
+            SendChatAction(chat_id=CHAT, action="typing"), "chat not found"
+        )
+        with pytest.raises(AdapterPermanentError, match="typing indicator"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+            )
+    finally:
+        await adapter.stop()
+
+
+async def test_typing_action_crosses_the_bot_api_wire(monkeypatch):
+    from aiogram import Bot
+    from aiogram.client.session.aiohttp import AiohttpSession
+    from aiogram.client.telegram import TelegramAPIServer
+    from aiohttp import web
+
+    from medre.adapters.telegram import session
+
+    action_requests = []
+    close_poll = asyncio.Event()
+
+    async def endpoint(request):
+        method = request.match_info["method"].lower()
+        data = await request.post()
+        if method == "getme":
+            result = {
+                "id": 99,
+                "is_bot": True,
+                "first_name": "Fixture",
+                "can_join_groups": True,
+                "can_read_all_group_messages": True,
+                "supports_guest_queries": False,
+                "supports_inline_queries": False,
+                "needs_inline_query_location": False,
+                "can_connect_to_business": False,
+                "has_main_web_app": False,
+                "has_topics_enabled": False,
+                "allows_users_to_create_topics": False,
+                "has_topic_sidebar": False,
+                "can_manage_bots": False,
+                "supports_join_request_queries": False,
+            }
+        elif method == "getwebhookinfo":
+            result = {
+                "url": "",
+                "has_custom_certificate": False,
+                "pending_update_count": 0,
+            }
+        elif method == "getupdates":
+            if data.get("offset") is None:
+                result = []
+            else:
+                await close_poll.wait()
+                result = []
+        elif method == "sendchataction":
+            action_requests.append(dict(data))
+            result = True
+        else:
+            raise web.HTTPNotFound()
+        return web.json_response({"ok": True, "result": result})
+
+    server = web.Application()
+    server.router.add_post("/bot{token}/{method}", endpoint)
+    runner = web.AppRunner(server, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        api = TelegramAPIServer.from_base(f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(
+            session, "Bot", lambda token: Bot(token, session=AiohttpSession(api=api))
+        )
+        adapter = TelegramAdapter(
+            TelegramConfig("telegram_bridge", (ADDRESS,), "99:loopback-fixture")
+        )
+        await adapter.start(context(admit_inbound=AsyncMock()))
+        try:
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
+            )
+            assert action_requests[0]["chat_id"] == str(CHAT)
+            assert action_requests[0]["action"] == "typing"
+            assert action_requests[0]["message_thread_id"] == str(TOPIC)
         finally:
             close_poll.set()
             await adapter.stop()

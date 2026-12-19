@@ -7,9 +7,10 @@ from medre.core.contracts import AdapterCapabilities
 VERSION = version("medre-adapter-telegram")
 CAPABILITIES = AdapterCapabilities(
     replies="native",
-    reactions="unsupported",
-    edits="unsupported",
+    reactions="native",
+    edits="fallback",
     deletes="unsupported",
     topic_rooms=True,
     max_text_chars=4_096,
+    typing=True,
 )

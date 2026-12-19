@@ -17,7 +17,13 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramUnauthorizedError,
 )
-from aiogram.types import LinkPreviewOptions, Message, ReplyParameters, Update
+from aiogram.types import (
+    LinkPreviewOptions,
+    Message,
+    ReactionTypeEmoji,
+    ReplyParameters,
+    Update,
+)
 from aiogram.utils.token import TokenValidationError
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
@@ -77,7 +83,7 @@ class TelegramSession:
         """The public identity observed during startup, never from the token."""
         return self._self_id
 
-    async def start(self, on_message: Callable[[Message], Awaitable[None]]) -> None:
+    async def start(self, on_update: Callable[[Update], Awaitable[None]]) -> None:
         async with asyncio.timeout(START_TIMEOUT):
             me = await self.bot.get_me(request_timeout=START_TIMEOUT)
             webhook = await self.bot.get_webhook_info(request_timeout=START_TIMEOUT)
@@ -87,7 +93,7 @@ class TelegramSession:
         self._self_id = me.id
         self.healthy = True
         self._worker = asyncio.create_task(
-            self._poll(on_message, initial), name="telegram-get-updates"
+            self._poll(on_update, initial), name="telegram-get-updates"
         )
 
     async def _get_updates(self, offset: int | None, *, timeout: int) -> list[Update]:
@@ -95,11 +101,13 @@ class TelegramSession:
             offset=offset,
             timeout=timeout,
             request_timeout=REQUEST_TIMEOUT,
-            allowed_updates=["message"],
+            # Messages, their edits, and user reactions are the update types
+            # the adapter decodes; everything else stays unsubscribed.
+            allowed_updates=["message", "edited_message", "message_reaction"],
         )
 
     async def _poll(
-        self, on_message: Callable[[Message], Awaitable[None]], initial: list[Update]
+        self, on_update: Callable[[Update], Awaitable[None]], initial: list[Update]
     ) -> None:
         pending: list[Update] | None = initial
         offset: int | None = None
@@ -117,7 +125,7 @@ class TelegramSession:
                 # random update ID after Telegram resets the sequence.
                 offset = None
                 for update in sorted(updates, key=lambda item: item.update_id):
-                    await self._admit_update(update, on_message)
+                    await self._admit_update(update, on_update)
                     offset = update.update_id + 1
             except (
                 TelegramConflictError,
@@ -151,9 +159,13 @@ class TelegramSession:
                 backoff = 1.0
 
     async def _admit_update(
-        self, update: Update, on_message: Callable[[Message], Awaitable[None]]
+        self, update: Update, on_update: Callable[[Update], Awaitable[None]]
     ) -> None:
-        message = update.message
+        # Edited messages carry the same message shape and gates as fresh
+        # messages; the caller distinguishes the two by update type.
+        message = (
+            update.message if update.message is not None else update.edited_message
+        )
         if (
             message is not None
             and message.chat.type in SUPPORTED_CHATS
@@ -163,7 +175,13 @@ class TelegramSession:
             and message.from_user.id != self._self_id
             and (not message.is_topic_message or topic_id(message) is not None)
         ):
-            await on_message(message)
+            await on_update(update)
+        elif update.message_reaction is not None:
+            reaction = update.message_reaction
+            if reaction.chat.type in SUPPORTED_CHATS and (
+                reaction.user is not None or reaction.actor_chat is not None
+            ):
+                await on_update(update)
 
     async def close(self) -> None:
         try:
@@ -258,6 +276,78 @@ class TelegramSession:
                 "Telegram send acceptance is unknown; inspect the chat before replay"
             ) from None
         return SendOutcome(message, reply_degraded)
+
+    async def set_reaction(self, chat: int, message_id: int, emoji: str) -> None:
+        """Set the relay account's single emoji reaction on one message.
+
+        Bots carry at most one reaction per message, so the canonical key is
+        the entire desired state and any prior relay reaction on the target is
+        replaced. The call is idempotent for the same key, which keeps a
+        cancelled attempt safe to replay. Telegram validates the emoji against
+        the chat's dynamic allowed-reaction list; every refusal stays terminal
+        with sanitized text — a refused reaction never degrades into posted
+        text noise.
+        """
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await self.bot.set_message_reaction(
+                    chat,
+                    message_id,
+                    reaction=[ReactionTypeEmoji(emoji=emoji)],
+                    request_timeout=SEND_TIMEOUT,
+                )
+        except TelegramRetryAfter as exc:
+            raise AdapterSendError(
+                "Telegram requested a retry delay", retry_after_seconds=exc.retry_after
+            ) from None
+        except (
+            TelegramBadRequest,
+            TelegramForbiddenError,
+            TelegramNotFound,
+            TelegramUnauthorizedError,
+        ):
+            raise AdapterPermanentError(
+                "Telegram rejected the reaction; check bot access, the target "
+                "message, and the chat's allowed reactions"
+            ) from None
+        except Exception:
+            raise AdapterPermanentError(
+                "Telegram reaction acceptance is unknown"
+            ) from None
+
+    async def send_typing(self, chat: int, topic: int | None) -> None:
+        """Show the transient composing indicator as one chat action.
+
+        The indicator expires on its own after about five seconds or when the
+        bot's next message lands, and Telegram offers no explicit stop, so a
+        clear update never crosses the wire. Refusals are sanitized and
+        terminal: the runtime counts typing failures without surface noise.
+        """
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await self.bot.send_chat_action(
+                    chat,
+                    "typing",
+                    message_thread_id=topic,
+                    request_timeout=SEND_TIMEOUT,
+                )
+        except TelegramRetryAfter as exc:
+            raise AdapterSendError(
+                "Telegram requested a retry delay", retry_after_seconds=exc.retry_after
+            ) from None
+        except (
+            TelegramBadRequest,
+            TelegramForbiddenError,
+            TelegramNotFound,
+            TelegramUnauthorizedError,
+        ):
+            raise AdapterPermanentError(
+                "Telegram rejected the typing indicator; check bot access and the chat or topic ID"
+            ) from None
+        except Exception:
+            raise AdapterPermanentError(
+                "Telegram typing acceptance is unknown"
+            ) from None
 
     async def _send_once(
         self,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Self, cast
 
@@ -35,6 +36,34 @@ def parse_message_id(value: object) -> int:
     if message_id >= 2**63:
         raise ValueError("Telegram message ID is out of range")
     return message_id
+
+
+_REACTION_EMOJI_MAX_CHARS = 64
+
+
+def parse_reaction_emoji(value: object) -> str:
+    """Read one canonical reaction key: a bounded emoji string.
+
+    Telegram's active reaction list is dynamic, so membership is the wire's
+    decision; this gate only refuses keys that no transport can represent —
+    empty, oversized, carrying control, surrogate, or separator characters,
+    or holding no non-ASCII character at all, which no reaction emoji does.
+    Format characters such as zero-width joiners stay valid so composed
+    emoji sequences survive intact.
+    """
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > _REACTION_EMOJI_MAX_CHARS
+    ):
+        raise ValueError("expected a bounded nonempty reaction key")
+    if any(unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in value):
+        raise ValueError("reaction key must not carry control or separator characters")
+    if value.isascii():
+        # Every reaction emoji, keycap sequence included, carries a non-ASCII
+        # code point; an all-ASCII key such as "+1" is prose, not an emoji.
+        raise ValueError("reaction key must contain an emoji character")
+    return value
 
 
 def parse_address(value: object) -> tuple[int, int | None]:
