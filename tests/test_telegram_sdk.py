@@ -1716,11 +1716,13 @@ async def test_send_typing_maps_sdk_failures_without_leaking_secrets(bot):
         bot.send_chat_action.side_effect = TelegramForbiddenError(
             SendChatAction(chat_id=CHAT, action="typing"), "example-secret"
         )
-        with pytest.raises(AdapterPermanentError, match="typing indicator"):
+        with pytest.raises(
+            AdapterPermanentError, match="typing indicator"
+        ) as forbidden:
             await adapter.send_typing(
                 TypingUpdate(TypingTarget("telegram_bridge", ADDRESS), 30.0)
             )
-        assert "example-secret" not in str(limited.value)
+        assert "example-secret" not in str(forbidden.value)
         bot.send_chat_action.side_effect = TelegramBadRequest(
             SendChatAction(chat_id=CHAT, action="typing"), "chat not found"
         )
