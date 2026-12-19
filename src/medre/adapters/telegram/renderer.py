@@ -36,10 +36,12 @@ duplicated inline. The composed degraded re-send shares the body's budget:
 the empty fallback wrapper is reserved before the body is truncated and the
 quote is cut to whatever budget remains. Binding resolves through core
 ``destination_native_message_id`` with ``require_fact=True`` — raw native
-references never drive sends — scoped to the destination chat, because
-Telegram message IDs are chat-scoped and forum topics share that ID space.
-Unbound, wrong-scope, or non-direct deliveries keep the readable inline
-``[replying to: …]`` fallback with ``fallback_applied="relation_reply"``.
+references never drive sends — scoped to the route's exact declared topic
+scope: the chat-only address declares thread None, the topic address
+declares its thread, and a bound fact carrying another scope never
+renders natively. Unbound, wrong-scope, or non-direct deliveries keep the
+readable inline ``[replying to: …]`` fallback with
+``fallback_applied="relation_reply"``.
 """
 
 from __future__ import annotations
@@ -92,6 +94,20 @@ _TEXT_RENDERER = TextRenderer()
 TEXT_CHARS_LIMIT = 4_096
 
 
+def _fact_matches_route_scope(relation: EventRelation, topic: int | None) -> bool:
+    """Whether the bound fact carries the route's exact declared topic scope.
+
+    A chat-only address declares thread None and a topic address declares
+    its thread, so a native target must carry that same scope: a target
+    bound in another scope — a topic-scoped copy against a chat-only
+    route, or a chat-only copy against a topic route — refuses the native
+    render and keeps the readable inline fallback.
+    """
+    fact = relation.target_fact
+    declared = str(topic) if topic is not None else None
+    return fact is not None and fact.native_thread_id == declared
+
+
 def _bound_reply(
     event: CanonicalEvent, ctx: RenderingContext
 ) -> tuple[EventRelation, str] | None:
@@ -103,8 +119,10 @@ def _bound_reply(
         return None
     relation = replies[0]
     try:
-        chat, _topic = parse_address(ctx.target_channel)
+        chat, topic = parse_address(ctx.target_channel)
     except ValueError:
+        return None
+    if not _fact_matches_route_scope(relation, topic):
         return None
     native_message_id = destination_native_message_id(
         relation, ctx.target_adapter, str(chat), require_fact=True
@@ -138,8 +156,10 @@ def _bound_reaction(
         return None
     relation = event.relations[0]
     try:
-        chat, _topic = parse_address(ctx.target_channel)
+        chat, topic = parse_address(ctx.target_channel)
     except ValueError:
+        return None
+    if not _fact_matches_route_scope(relation, topic):
         return None
     native_message_id = destination_native_message_id(
         relation, ctx.target_adapter, str(chat), require_fact=True

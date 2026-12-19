@@ -40,8 +40,9 @@ disables link previews and supports plain text in private chats, groups,
 supergroups, and existing forum topics you list in the configuration.
 
 Replies are delivered as native Telegram replies when core binds the
-destination target; without a bound target the reply degrades to a
-readable inline `[replying to: ...]` prefix in the message body.
+destination target in the route's declared chat or topic scope; without
+a bound target in that scope the reply degrades to a readable inline
+`[replying to: ...]` prefix in the message body.
 
 While core holds a typing lease for an allowlisted chat or topic, the
 adapter shows the native composing indicator with one `typing` chat
@@ -49,8 +50,8 @@ action. Clearing the lease makes no call: Telegram's indicator expires
 on its own after a few seconds.
 
 Reactions are delivered natively when core binds the destination
-message: the relay account sets the bound emoji as its single reaction
-on that message. A reaction without a bound target, or a canonical key
+message in the route's declared scope: the relay account sets the
+bound emoji as its single reaction on that message. A reaction without a bound target, or a canonical key
 that cannot be an emoji at all (plain ASCII text such as `+1`), stays
 a readable inline `reacted ...` description; a wire-refused emoji
 fails the delivery closed instead of posting text noise.
@@ -72,7 +73,10 @@ Forum-topic routes name `CHAT_ID/TOPIC_ID`, while Telegram identifies
 each message by its bare chat, so core binds no native target on a
 topic route: replies and reactions degrade there to the inline forms
 described above, and an incoming edit fallback from another transport
-is suppressed instead of rendered.
+is suppressed instead of rendered. The declared scope gates the other
+direction too: a native copy that lives in a forum topic refuses the
+chat-only route's native reply or reaction target and keeps the same
+inline forms.
 
 Deletes and attachments are outside this release.
 

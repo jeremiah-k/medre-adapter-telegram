@@ -398,10 +398,32 @@ async def test_unresolved_reply_keeps_the_inline_fallback(renderer, fact):
     assert result.fallback_applied == "relation_reply"
 
 
-async def test_bound_reply_in_a_topic_address_binds_by_chat_scope(renderer):
-    event = replace_event(message(), relations=(reply_relation(),))
-    result = await render(renderer, event, target_channel=f"{SAMPLE_CHANNEL}/7")
-    assert result.payload["reply_native_ref"] == REPLY_ID
+async def test_bound_reply_keeps_the_inline_fallback_across_topic_scopes(renderer):
+    # A chat-only fact never renders a topic route's native reply and a
+    # topic-scoped fact never renders a chat-only route's native reply:
+    # each route declares its exact topic scope, and a target bound in
+    # the other scope keeps the readable inline prefix instead.
+    bare = replace_event(message(), relations=(reply_relation(),))
+    topic_route = await render(renderer, bare, target_channel=f"{SAMPLE_CHANNEL}/7")
+    assert "reply_native_ref" not in topic_route.payload
+    assert "[replying to: Earlier topic]" in topic_route.payload["text"]
+    assert topic_route.fallback_applied == "relation_reply"
+    topic_scoped = RelationTargetFact(
+        status="bound",
+        adapter=TARGET,
+        native_channel_id=SAMPLE_CHANNEL,
+        native_message_id=REPLY_ID,
+        native_thread_id="7",
+        direction="outbound",
+    )
+    bare_route = await render(
+        renderer,
+        replace_event(message(), relations=(reply_relation(topic_scoped),)),
+        target_channel=CHANNEL,
+    )
+    assert "reply_native_ref" not in bare_route.payload
+    assert "[replying to: Earlier topic]" in bare_route.payload["text"]
+    assert bare_route.fallback_applied == "relation_reply"
 
 
 async def test_reply_needs_exactly_one_reply_relation(renderer):
@@ -834,6 +856,85 @@ async def bound_reaction_fact(tmp_path):
     return fact
 
 
+@pytest.fixture
+async def topic_scoped_reaction_fact(tmp_path):
+    """Produce the bound fact for a topic-scoped outbound copy by real binding.
+
+    The bot's outbound Telegram copy lives in a forum topic — the bare
+    chat in native_channel_id with the thread in native_thread_id — and
+    core's relation enricher still binds the reaction relation for the
+    bare chat route, the same storage-backed enrichment the delivery
+    runner performs before rendering: native_channel_id matches and the
+    binding compares no thread.
+    """
+    from medre.core.engine.pipeline import PipelineConfig, PipelineRunner
+    from medre.core.events.bus import EventBus
+    from medre.core.events.canonical import (
+        CanonicalEvent,
+        EventMetadata,
+        NativeMessageRef,
+    )
+    from medre.core.planning import FallbackResolver, RelationResolver
+    from medre.core.planning.relation_enricher import RelationEnricher
+    from medre.core.routing import Router
+    from medre.core.storage.sqlite.storage import SQLiteStorage
+
+    target = CanonicalEvent(
+        event_id="tg-target",
+        event_kind=EventKind.MESSAGE_CREATED,
+        schema_version=1,
+        timestamp=datetime.now(timezone.utc),
+        source_adapter="matrix_bridge",
+        source_transport_id="@river:example.org",
+        source_channel_id="!room:example.org",
+        parent_event_id=None,
+        lineage=(),
+        relations=(),
+        payload={"text": "Original body"},
+        metadata=EventMetadata(),
+    )
+    storage = SQLiteStorage(str(tmp_path / "binding-topic.sqlite3"))
+    await storage.initialize()
+    try:
+        runner = PipelineRunner(
+            PipelineConfig(
+                storage=storage,
+                router=Router([]),
+                fallback_resolver=FallbackResolver(),
+                relation_resolver=RelationResolver(storage=storage),
+                adapters={},
+                event_bus=EventBus(),
+            )
+        )
+        admitted = await runner.admit_ingress(target, "live")
+        assert admitted.created
+        await storage.store_native_ref(
+            NativeMessageRef(
+                id="nref-topic-outbound",
+                event_id="tg-target",
+                adapter=TARGET,
+                native_channel_id=SAMPLE_CHANNEL,
+                native_message_id=REACTION_TARGET_ID,
+                native_thread_id="7",
+                native_relation_id=None,
+                direction="outbound",
+                metadata={},
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        enriched = await RelationEnricher(storage).enrich_for_target(
+            replace_event(message(), relations=(reaction_relation(None),)),
+            target_adapter=TARGET,
+            target_channel=SAMPLE_CHANNEL,
+        )
+        fact = enriched.relations[0].target_fact
+    finally:
+        await storage.close()
+    assert fact is not None and fact.status == "bound"
+    assert fact.native_message_id == REACTION_TARGET_ID
+    return fact
+
+
 def test_capability_declares_native_reactions_shared_by_fake_and_real():
     assert CAPABILITIES.reactions == "native"
 
@@ -952,6 +1053,22 @@ async def test_bound_reaction_represents_the_event_natively(
         "reaction_emoji": "👍",
     }
     assert result.fallback_applied is None
+
+
+async def test_topic_scoped_reaction_fact_keeps_the_inline_description(
+    renderer, topic_scoped_reaction_fact
+):
+    # The outbound copy lives in a forum topic and core still binds its
+    # record for the chat-only route — native_channel_id names the bare
+    # chat and the binding compares no thread — so the route's own
+    # declared scope is what refuses the native render, and the reaction
+    # never lands on the topic message.
+    fact = topic_scoped_reaction_fact
+    assert fact.native_thread_id == "7"
+    result = await render(renderer, reaction_event(fact=fact), target_channel=CHANNEL)
+    assert "reaction_native_ref" not in result.payload
+    assert "reacted 👍" in result.payload["text"]
+    assert result.fallback_applied == "relation_reaction"
 
 
 async def test_strategy_fallback_never_renders_a_native_reaction(
