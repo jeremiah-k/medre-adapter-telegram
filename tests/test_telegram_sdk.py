@@ -109,7 +109,43 @@ def update(
     return Update.model_validate({"update_id": update_id, key: message})
 
 
-async def admit_updates(bot, *updates):
+def reaction_update(
+    update_id,
+    *,
+    chat=CHAT,
+    message_id=31,
+    actor=21,
+    new=("👍",),
+    old=(),
+    user=True,
+    actor_chat_title=None,
+):
+    from aiogram.types import Update
+
+    def entry(spec):
+        if spec == "custom":
+            return {"type": "custom_emoji", "custom_emoji_id": "456"}
+        return {"type": "emoji", "emoji": spec}
+
+    payload = {
+        "chat": {"id": chat, "type": "supergroup"},
+        "message_id": message_id,
+        "date": int(datetime.now(UTC).timestamp()),
+        "old_reaction": [entry(spec) for spec in old],
+        "new_reaction": [entry(spec) for spec in new],
+    }
+    if actor_chat_title is not None:
+        payload["actor_chat"] = {
+            "id": -1009999,
+            "type": "supergroup",
+            "title": actor_chat_title,
+        }
+    elif user:
+        payload["user"] = {"id": actor, "is_bot": False, "first_name": "Reactor"}
+    return Update.model_validate({"update_id": update_id, "message_reaction": payload})
+
+
+async def admit_updates(bot, *updates, allowlist=(ADDRESS,)):
     """Poll one batch through the real session into the admission sink."""
     from medre.core.ingress.types import AdmissionResult
 
@@ -129,7 +165,7 @@ async def admit_updates(bot, *updates):
         return AdmissionResult(event.event_id, True, provenance, "pending")
 
     adapter = TelegramAdapter(
-        TelegramConfig("telegram_bridge", (ADDRESS,), "example-secret")
+        TelegramConfig("telegram_bridge", allowlist, "example-secret")
     )
     await adapter.start(context(admit_inbound=admit))
     try:
@@ -204,6 +240,106 @@ async def test_edit_gates_drop_unrepresentable_updates(bot):
     assert admitted == []
 
 
+async def test_inbound_emoji_reactions_become_canonical_reaction_events(bot):
+    admitted = await admit_updates(
+        bot,
+        reaction_update(41, message_id=31, new=("👍", "🔥")),
+        allowlist=(PLAIN,),
+    )
+    assert len(admitted) == 2
+    for event, emoji in zip(admitted, ("👍", "🔥"), strict=True):
+        assert event.event_kind == "message.reacted"
+        assert event.event_id == (
+            f"telegram:telegram_bridge:{CHAT}:31:reaction:21:{emoji}"
+        )
+        assert event.payload == {"text": ""}
+        assert event.source_native_ref is None
+        # A reaction update names only the chat: Telegram carries no topic
+        # identity for reactions, so the channel stays bare.
+        assert event.source_channel_id == str(CHAT)
+        assert len(event.relations) == 1
+        relation = event.relations[0]
+        assert relation.relation_type == "reaction"
+        assert relation.key == emoji
+        assert relation.target_event_id is None
+        assert relation.target_fact is None
+        assert relation.target_native_ref == NativeRef(
+            "telegram_bridge", str(CHAT), "31", None
+        )
+    actor = admitted[0].metadata.native.data["telegram"]
+    assert actor["author_id"] == "21"
+
+
+async def test_reaction_subscription_requests_the_reaction_update_type(bot):
+    blocked = asyncio.Event()
+
+    async def poll(*, timeout, **_):
+        if timeout == 1:
+            return []
+        blocked.set()
+        await asyncio.Event().wait()
+
+    bot.get_updates.side_effect = poll
+    adapter = TelegramAdapter(
+        TelegramConfig("telegram_bridge", (ADDRESS,), "example-secret")
+    )
+    await adapter.start(context(admit_inbound=AsyncMock()))
+    try:
+        request = bot.get_updates.await_args_list[0]
+        assert request.kwargs["allowed_updates"] == [
+            "message",
+            "edited_message",
+            "message_reaction",
+        ]
+    finally:
+        await adapter.stop()
+
+
+async def test_reaction_decodes_skip_unrepresentable_and_removed_entries(bot):
+    admitted = await admit_updates(
+        bot,
+        reaction_update(41, new=("👍", "custom"), old=()),
+        reaction_update(42, new=(), old=("🔥",)),
+        # A malformed or prose-shaped key never enters canonical state.
+        reaction_update(43, message_id=32, new=("👍", "\x07", "like", "x" * 65)),
+        allowlist=(PLAIN,),
+    )
+    assert len(admitted) == 2
+    assert [event.relations[0].key for event in admitted] == ["👍", "👍"]
+
+
+async def test_reactions_admit_only_bare_chat_routes_and_known_actors(bot):
+    admitted = await admit_updates(
+        bot,
+        reaction_update(41),
+        reaction_update(42, user=False),
+        allowlist=(ADDRESS,),
+    )
+    # A topic-only route cannot scope a reaction (the update carries no
+    # topic), and an update with neither actor form stays undecoded.
+    assert admitted == []
+    attributed = await admit_updates(
+        bot,
+        reaction_update(43, user=False, actor_chat_title="Workshop crew"),
+        allowlist=(PLAIN,),
+    )
+    assert len(attributed) == 1
+    actor = attributed[0].metadata.native.data["telegram"]
+    assert actor["author_id"] == "-1009999"
+    assert actor["author_name"] == "Workshop crew"
+
+
+async def test_redelivered_reactions_map_to_one_event_id(bot):
+    first = await admit_updates(
+        bot, reaction_update(41, message_id=31), allowlist=(PLAIN,)
+    )
+    replay = await admit_updates(
+        bot, reaction_update(41, message_id=31), allowlist=(PLAIN,)
+    )
+    assert len(first) == len(replay) == 1
+    assert first[0].event_id == replay[0].event_id
+
+
 async def test_poll_receipts_confirm_only_admitted_prefix_and_reset_idle_offset(bot):
     admitted = []
     blocked = asyncio.Event()
@@ -253,7 +389,8 @@ async def test_poll_receipts_confirm_only_admitted_prefix_and_reset_idle_offset(
         requests = bot.get_updates.await_args_list
         assert [call.kwargs["offset"] for call in requests] == [None, 8, 12, None]
         assert all(
-            call.kwargs["allowed_updates"] == ["message", "edited_message"]
+            call.kwargs["allowed_updates"]
+            == ["message", "edited_message", "message_reaction"]
             for call in requests
         )
         assert all(
@@ -480,7 +617,8 @@ async def test_bot_api_over_http_preserves_poll_offset_and_topic(monkeypatch):
             assert admitted == ["21", "22", "22"]
             assert [poll.get("offset") for poll in poll_requests] == [None, "22", "23"]
             assert all(
-                json.loads(poll["allowed_updates"]) == ["message", "edited_message"]
+                json.loads(poll["allowed_updates"])
+                == ["message", "edited_message", "message_reaction"]
                 for poll in poll_requests
             )
 

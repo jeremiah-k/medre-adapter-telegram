@@ -165,6 +165,83 @@ def edit_event(
     )
 
 
+def reaction_event_id(
+    adapter_id: str,
+    *,
+    chat_id: str,
+    message_id: str,
+    actor_id: str,
+    emoji: str,
+) -> str:
+    """Name one reaction fact: who reacted with what to which message.
+
+    Telegram assigns no identity to a reaction, so the scheme derives one
+    from the reaction fact itself. The same update redelivered maps to the
+    same canonical ID, and a removed-then-repeated reaction maps to the
+    fact it re-asserts.
+    """
+    return f"telegram:{adapter_id}:{chat_id}:{message_id}:reaction:{actor_id}:{emoji}"
+
+
+def reaction_event(
+    adapter_id: str,
+    *,
+    chat_id: str,
+    message_id: str,
+    emoji: str,
+    timestamp: datetime,
+    actor_id: str,
+    actor_name: str,
+) -> CanonicalEvent:
+    """Build the canonical reaction event for one emoji reaction fact.
+
+    The reacted message is referenced through its native ref, and the event
+    mints no native ref of its own: the message's ID must keep binding
+    uniquely to the message event, and nothing in the Bot API can address a
+    reaction instance. A reaction carries no body text; the exact canonical
+    key is the reaction's whole content.
+    """
+    return CanonicalEvent(
+        event_id=reaction_event_id(
+            adapter_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            actor_id=actor_id,
+            emoji=emoji,
+        ),
+        event_kind=EventKind.MESSAGE_REACTED,
+        schema_version=1,
+        timestamp=timestamp,
+        source_adapter=adapter_id,
+        source_transport_id="telegram",
+        source_channel_id=chat_id,
+        parent_event_id=None,
+        lineage=(),
+        relations=(
+            EventRelation(
+                relation_type="reaction",
+                target_event_id=None,
+                target_native_ref=NativeRef(adapter_id, chat_id, message_id),
+                key=emoji,
+                fallback_text=None,
+            ),
+        ),
+        payload={"text": ""},
+        metadata=EventMetadata(
+            native=NativeMetadata(
+                data={
+                    "telegram": {
+                        "schema_version": 1,
+                        "author_id": actor_id,
+                        "author_name": actor_name,
+                    }
+                }
+            )
+        ),
+        source_native_ref=None,
+    )
+
+
 def fake_event(
     adapter_id: str,
     text: str,
