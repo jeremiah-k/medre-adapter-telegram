@@ -13,7 +13,9 @@ Create a bot with [BotFather](https://t.me/BotFather) and keep its token
 private. For a private chat, open the chat and send the bot a message.
 For groups, add the bot and configure its
 [privacy mode](https://core.telegram.org/bots/features#privacy-mode) so
-it can see ordinary messages. A forum topic is a thread in a supergroup
+it can see ordinary messages. Reaction updates arrive only while the
+bot is an administrator of that group or supergroup, so promote it when
+reactions should bridge. A forum topic is a thread in a supergroup
 with topics enabled; add the bot to that supergroup.
 
 ## Install MEDRE and the adapter

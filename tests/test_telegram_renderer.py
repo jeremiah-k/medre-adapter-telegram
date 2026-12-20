@@ -17,6 +17,7 @@ replies keep the readable inline fallback.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -24,7 +25,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from medre.core.contracts import AdapterContext, AdapterPermanentError
+from medre.core.contracts import AdapterContext, AdapterPermanentError, AdapterSendError
 from medre.core.events import (
     CanonicalEvent,
     EventKind,
@@ -397,10 +398,32 @@ async def test_unresolved_reply_keeps_the_inline_fallback(renderer, fact):
     assert result.fallback_applied == "relation_reply"
 
 
-async def test_bound_reply_in_a_topic_address_binds_by_chat_scope(renderer):
-    event = replace_event(message(), relations=(reply_relation(),))
-    result = await render(renderer, event, target_channel=f"{SAMPLE_CHANNEL}/7")
-    assert result.payload["reply_native_ref"] == REPLY_ID
+async def test_bound_reply_keeps_the_inline_fallback_across_topic_scopes(renderer):
+    # A chat-only fact never renders a topic route's native reply and a
+    # topic-scoped fact never renders a chat-only route's native reply:
+    # each route declares its exact topic scope, and a target bound in
+    # the other scope keeps the readable inline prefix instead.
+    bare = replace_event(message(), relations=(reply_relation(),))
+    topic_route = await render(renderer, bare, target_channel=f"{SAMPLE_CHANNEL}/7")
+    assert "reply_native_ref" not in topic_route.payload
+    assert "[replying to: Earlier topic]" in topic_route.payload["text"]
+    assert topic_route.fallback_applied == "relation_reply"
+    topic_scoped = RelationTargetFact(
+        status="bound",
+        adapter=TARGET,
+        native_channel_id=SAMPLE_CHANNEL,
+        native_message_id=REPLY_ID,
+        native_thread_id="7",
+        direction="outbound",
+    )
+    bare_route = await render(
+        renderer,
+        replace_event(message(), relations=(reply_relation(topic_scoped),)),
+        target_channel=CHANNEL,
+    )
+    assert "reply_native_ref" not in bare_route.payload
+    assert "[replying to: Earlier topic]" in bare_route.payload["text"]
+    assert bare_route.fallback_applied == "relation_reply"
 
 
 async def test_reply_needs_exactly_one_reply_relation(renderer):
@@ -506,8 +529,8 @@ async def test_unrepresented_relations_still_report_their_fallback(renderer):
 # ---------------------------------------------------------------------------
 
 
-async def started_fake():
-    fake = FakeTelegramAdapter("tg-fake")
+async def started_fake(chat_allowlist: tuple[str, ...] = (SAMPLE_CHANNEL,)):
+    fake = FakeTelegramAdapter("tg-fake", chat_allowlist=chat_allowlist)
     ctx = AdapterContext(
         adapter_id="tg-fake",
         publish_inbound=AsyncMock(),
@@ -573,6 +596,24 @@ def test_fake_instances_of_one_adapter_continue_one_id_namespace():
     assert seeded.event_id != replayed.event_id
 
 
+async def test_fake_deliver_records_and_accepts_native_reaction_payloads():
+    fake = await started_fake()
+    try:
+        handoff = await fake.deliver(
+            RenderingResult(
+                "src",
+                "tg-fake",
+                SAMPLE_CHANNEL,
+                {"reaction_native_ref": "77", "reaction_emoji": "👍"},
+            )
+        )
+        assert handoff.native_message_id is None
+        assert handoff.metadata == {"telegram": {"reaction_applied": True}}
+        assert fake.sent_reactions == [(int(SAMPLE_CHANNEL), 77, "👍")]
+    finally:
+        await fake.stop()
+
+
 async def test_fake_deliver_shares_the_real_payload_contract():
     fake = await started_fake()
     try:
@@ -599,8 +640,61 @@ async def test_fake_deliver_shares_the_real_payload_contract():
         await fake.stop()
 
 
-async def test_fake_deliver_splits_topic_addresses_like_the_real_adapter():
+async def test_fake_deliver_refuses_an_unconfigured_destination():
     fake = await started_fake()
+    try:
+        with pytest.raises(AdapterPermanentError, match="allowed chat or topic"):
+            await fake.deliver(
+                RenderingResult("src", "tg-fake", "-1001234567899", {"text": "hi"})
+            )
+        with pytest.raises(AdapterPermanentError, match="allowed chat or topic"):
+            await fake.deliver(RenderingResult("src", "tg-fake", None, {"text": "hi"}))
+        assert fake.sent_reactions == []
+    finally:
+        await fake.stop()
+
+
+async def test_fake_deliver_refuses_an_empty_or_oversized_body():
+    fake = await started_fake()
+    try:
+        with pytest.raises(AdapterPermanentError, match="nonempty"):
+            await fake.deliver(
+                RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "  "})
+            )
+        with pytest.raises(AdapterPermanentError, match="4096"):
+            await fake.deliver(
+                RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "x" * 4097})
+            )
+        assert fake.sent_reactions == []
+    finally:
+        await fake.stop()
+
+
+async def test_fake_deliver_refuses_an_over_budget_reply_fallback():
+    # The combined reply fallback message the wire call would carry must fit
+    # the same 4096-character budget the real adapter enforces.
+    fake = await started_fake()
+    try:
+        with pytest.raises(AdapterPermanentError, match="reply"):
+            await fake.deliver(
+                RenderingResult(
+                    "src",
+                    "tg-fake",
+                    SAMPLE_CHANNEL,
+                    {
+                        "text": "hi",
+                        "reply_native_ref": REPLY_ID,
+                        "reply_fallback_text": "x" * 5000,
+                    },
+                )
+            )
+        assert fake.sent_reactions == []
+    finally:
+        await fake.stop()
+
+
+async def test_fake_deliver_splits_topic_addresses_like_the_real_adapter():
+    fake = await started_fake((SAMPLE_CHANNEL, f"{SAMPLE_CHANNEL}/7"))
     try:
         handoff = await fake.deliver(
             RenderingResult("src", "tg-fake", f"{SAMPLE_CHANNEL}/7", {"text": "hi"})
@@ -614,6 +708,532 @@ async def test_fake_deliver_splits_topic_addresses_like_the_real_adapter():
         assert plain.native_thread_id is None
     finally:
         await fake.stop()
+
+
+# ---------------------------------------------------------------------------
+# Transient typing port
+# ---------------------------------------------------------------------------
+
+
+def typing_update(
+    channel: str, *, typing: bool = True, timeout_seconds: float | None = None
+):
+    from medre.core.contracts.typing import TypingTarget, TypingUpdate
+
+    # A zero timeout is the core-side clear; a positive timeout carries the
+    # desired indicator lifetime.
+    if timeout_seconds is None:
+        timeout_seconds = 30.0 if typing else 0.0
+    return TypingUpdate(TypingTarget("tg-fake", channel), timeout_seconds)
+
+
+async def test_fake_typing_records_the_native_chat_action():
+    # The topic address is an explicitly configured destination here, like
+    # the bare chat.
+    fake = await started_fake((SAMPLE_CHANNEL, f"{SAMPLE_CHANNEL}/7"))
+    try:
+        await fake.send_typing(typing_update(SAMPLE_CHANNEL))
+        assert fake.sent_typing == [(int(SAMPLE_CHANNEL), None)]
+        await fake.send_typing(typing_update(f"{SAMPLE_CHANNEL}/7"))
+        assert fake.sent_typing[-1] == (int(SAMPLE_CHANNEL), 7)
+    finally:
+        await fake.stop()
+
+
+async def test_fake_typing_skips_a_lease_shorter_than_the_indicator_lifetime():
+    fake = await started_fake()
+    try:
+        # The chat action holds the indicator for about five seconds and
+        # cannot be stopped, so the shorter lease makes no call.
+        await fake.send_typing(typing_update(SAMPLE_CHANNEL, timeout_seconds=1.0))
+        assert fake.sent_typing == []
+    finally:
+        await fake.stop()
+
+
+async def test_fake_typing_refuses_an_unconfigured_destination():
+    fake = await started_fake()
+    try:
+        # A valid but unconfigured topic refuses at the destination gate,
+        # before the parse and before the clear handling.
+        with pytest.raises(AdapterPermanentError, match="chat or topic"):
+            await fake.send_typing(typing_update(f"{SAMPLE_CHANNEL}/7"))
+        with pytest.raises(AdapterPermanentError, match="chat or topic"):
+            await fake.send_typing(typing_update(f"{SAMPLE_CHANNEL}/7", typing=False))
+        assert fake.sent_typing == []
+    finally:
+        await fake.stop()
+
+
+async def test_fake_typing_stopped_refuses_and_records_nothing():
+    # The stopped fake refuses like the real adapter's unavailable session:
+    # a transient send error, not the permanent subclass.
+    fake = FakeTelegramAdapter("tg-fake")
+    with pytest.raises(AdapterSendError, match="stopped") as refused:
+        await fake.send_typing(typing_update(SAMPLE_CHANNEL))
+    assert type(refused.value) is AdapterSendError
+    assert fake.sent_typing == []
+
+
+async def test_fake_deliver_stopped_refuses_and_records_nothing():
+    fake = FakeTelegramAdapter("tg-fake")
+    with pytest.raises(AdapterSendError, match="stopped") as refused:
+        await fake.deliver(
+            RenderingResult("src", "tg-fake", SAMPLE_CHANNEL, {"text": "hi"})
+        )
+    assert type(refused.value) is AdapterSendError
+    assert fake.sent_reactions == []
+
+
+async def test_fake_typing_refuses_a_foreign_adapter_target():
+    fake = await started_fake()
+    try:
+        from medre.core.contracts.typing import TypingTarget, TypingUpdate
+
+        with pytest.raises(AdapterSendError, match="unavailable"):
+            await fake.send_typing(
+                TypingUpdate(TypingTarget("other-bridge", SAMPLE_CHANNEL), 30.0)
+            )
+        assert fake.sent_typing == []
+    finally:
+        await fake.stop()
+
+
+async def test_fake_typing_refuses_an_unparsable_destination():
+    fake = await started_fake()
+    try:
+        with pytest.raises(AdapterPermanentError, match="chat or topic"):
+            await fake.send_typing(typing_update("not-an-address"))
+        assert fake.sent_typing == []
+    finally:
+        await fake.stop()
+
+
+def test_capability_declares_the_transient_typing_port():
+    assert CAPABILITIES.typing is True
+
+
+# ---------------------------------------------------------------------------
+# Native reactions
+# ---------------------------------------------------------------------------
+
+REACTION_TARGET_ID = "77"
+
+
+def reaction_relation(
+    fact: RelationTargetFact | None, key: str = "👍"
+) -> EventRelation:
+    return EventRelation(
+        relation_type="reaction",
+        target_event_id="tg-target",
+        target_native_ref=NativeRef(TARGET, SAMPLE_CHANNEL, REACTION_TARGET_ID),
+        key=key,
+        fallback_text=None,
+        metadata={},
+        target_fact=fact,
+    )
+
+
+def reaction_event(
+    relations: tuple[EventRelation, ...] | None = None,
+    fact: RelationTargetFact | None = None,
+):
+    return replace_event(
+        message(),
+        event_kind=EventKind.MESSAGE_REACTED,
+        payload={"text": ""},
+        relations=(reaction_relation(fact),) if relations is None else relations,
+    )
+
+
+@pytest.fixture
+async def bound_reaction_fact(tmp_path):
+    """Produce the bound reaction fact by real binding, never by hand.
+
+    The target canonical event and the bot's outbound Telegram copy are
+    stored in real SQLiteStorage, and core's relation enricher binds the
+    reaction relation for the bare chat route — the same storage-backed
+    binding the delivery runner performs before rendering.
+    """
+    from medre.core.engine.pipeline import PipelineConfig, PipelineRunner
+    from medre.core.events.bus import EventBus
+    from medre.core.events.canonical import (
+        CanonicalEvent,
+        EventMetadata,
+        NativeMessageRef,
+    )
+    from medre.core.planning import FallbackResolver, RelationResolver
+    from medre.core.planning.relation_enricher import RelationEnricher
+    from medre.core.routing import Router
+    from medre.core.storage.sqlite.storage import SQLiteStorage
+
+    target = CanonicalEvent(
+        event_id="tg-target",
+        event_kind=EventKind.MESSAGE_CREATED,
+        schema_version=1,
+        timestamp=datetime.now(timezone.utc),
+        source_adapter="matrix_bridge",
+        source_transport_id="@river:example.org",
+        source_channel_id="!room:example.org",
+        parent_event_id=None,
+        lineage=(),
+        relations=(),
+        payload={"text": "Original body"},
+        metadata=EventMetadata(),
+    )
+    storage = SQLiteStorage(str(tmp_path / "binding.sqlite3"))
+    await storage.initialize()
+    try:
+        runner = PipelineRunner(
+            PipelineConfig(
+                storage=storage,
+                router=Router([]),
+                fallback_resolver=FallbackResolver(),
+                relation_resolver=RelationResolver(storage=storage),
+                adapters={},
+                event_bus=EventBus(),
+            )
+        )
+        admitted = await runner.admit_ingress(target, "live")
+        assert admitted.created
+        await storage.store_native_ref(
+            NativeMessageRef(
+                id="nref-reaction-outbound",
+                event_id="tg-target",
+                adapter=TARGET,
+                native_channel_id=SAMPLE_CHANNEL,
+                native_message_id=REACTION_TARGET_ID,
+                native_thread_id=None,
+                native_relation_id=None,
+                direction="outbound",
+                metadata={},
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        enriched = await RelationEnricher(storage).enrich_for_target(
+            replace_event(message(), relations=(reaction_relation(None),)),
+            target_adapter=TARGET,
+            target_channel=SAMPLE_CHANNEL,
+        )
+        fact = enriched.relations[0].target_fact
+    finally:
+        await storage.close()
+    assert fact is not None and fact.status == "bound"
+    assert fact.native_message_id == REACTION_TARGET_ID
+    return fact
+
+
+@pytest.fixture
+async def topic_scoped_reaction_fact(tmp_path):
+    """Produce the bound fact for a topic-scoped outbound copy by real binding.
+
+    The bot's outbound Telegram copy lives in a forum topic — the bare
+    chat in native_channel_id with the thread in native_thread_id — and
+    core's relation enricher still binds the reaction relation for the
+    bare chat route, the same storage-backed enrichment the delivery
+    runner performs before rendering: native_channel_id matches and the
+    binding compares no thread.
+    """
+    from medre.core.engine.pipeline import PipelineConfig, PipelineRunner
+    from medre.core.events.bus import EventBus
+    from medre.core.events.canonical import (
+        CanonicalEvent,
+        EventMetadata,
+        NativeMessageRef,
+    )
+    from medre.core.planning import FallbackResolver, RelationResolver
+    from medre.core.planning.relation_enricher import RelationEnricher
+    from medre.core.routing import Router
+    from medre.core.storage.sqlite.storage import SQLiteStorage
+
+    target = CanonicalEvent(
+        event_id="tg-target",
+        event_kind=EventKind.MESSAGE_CREATED,
+        schema_version=1,
+        timestamp=datetime.now(timezone.utc),
+        source_adapter="matrix_bridge",
+        source_transport_id="@river:example.org",
+        source_channel_id="!room:example.org",
+        parent_event_id=None,
+        lineage=(),
+        relations=(),
+        payload={"text": "Original body"},
+        metadata=EventMetadata(),
+    )
+    storage = SQLiteStorage(str(tmp_path / "binding-topic.sqlite3"))
+    await storage.initialize()
+    try:
+        runner = PipelineRunner(
+            PipelineConfig(
+                storage=storage,
+                router=Router([]),
+                fallback_resolver=FallbackResolver(),
+                relation_resolver=RelationResolver(storage=storage),
+                adapters={},
+                event_bus=EventBus(),
+            )
+        )
+        admitted = await runner.admit_ingress(target, "live")
+        assert admitted.created
+        await storage.store_native_ref(
+            NativeMessageRef(
+                id="nref-topic-outbound",
+                event_id="tg-target",
+                adapter=TARGET,
+                native_channel_id=SAMPLE_CHANNEL,
+                native_message_id=REACTION_TARGET_ID,
+                native_thread_id="7",
+                native_relation_id=None,
+                direction="outbound",
+                metadata={},
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        enriched = await RelationEnricher(storage).enrich_for_target(
+            replace_event(message(), relations=(reaction_relation(None),)),
+            target_adapter=TARGET,
+            target_channel=SAMPLE_CHANNEL,
+        )
+        fact = enriched.relations[0].target_fact
+    finally:
+        await storage.close()
+    assert fact is not None and fact.status == "bound"
+    assert fact.native_message_id == REACTION_TARGET_ID
+    return fact
+
+
+def test_capability_declares_native_reactions_shared_by_fake_and_real():
+    assert CAPABILITIES.reactions == "native"
+
+
+# ---------------------------------------------------------------------------
+# Edited identity
+# ---------------------------------------------------------------------------
+
+
+def test_capability_declares_fallback_edits():
+    # Telegram users edit natively and the bridge observes the edit, but
+    # the adapter cannot rewrite a Telegram message in place, so inbound
+    # edits from other transports render as readable text.
+    assert CAPABILITIES.edits == "fallback"
+
+
+def test_edit_event_ids_are_deterministic_per_edit_instance():
+    from medre.adapters.telegram.events import edit_event_id
+
+    edited_at = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+    first = edit_event_id(
+        "tg-bridge",
+        chat_id=SAMPLE_CHANNEL,
+        message_id="31",
+        edited_at=edited_at,
+        text="Corrected text",
+    )
+    replayed = edit_event_id(
+        "tg-bridge",
+        chat_id=SAMPLE_CHANNEL,
+        message_id="31",
+        edited_at=edited_at,
+        text="Corrected text",
+    )
+    assert first == replayed
+    digest = hashlib.sha256(b"Corrected text").hexdigest()[:8]
+    assert first == (
+        f"telegram:tg-bridge:{SAMPLE_CHANNEL}:31:edit:"
+        f"{int(edited_at.timestamp())}:{digest}"
+    )
+    distinct_body = edit_event_id(
+        "tg-bridge",
+        chat_id=SAMPLE_CHANNEL,
+        message_id="31",
+        edited_at=edited_at,
+        text="Different body",
+    )
+    assert distinct_body != first
+    other_message = edit_event_id(
+        "tg-bridge",
+        chat_id=SAMPLE_CHANNEL,
+        message_id="32",
+        edited_at=edited_at,
+        text="Corrected text",
+    )
+    assert other_message != first
+
+
+def test_edit_event_carries_a_typed_relation_and_no_native_ref():
+    from medre.adapters.telegram.events import edit_event
+
+    edited_at = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc)
+    event = edit_event(
+        "tg-bridge",
+        chat_id=SAMPLE_CHANNEL,
+        thread_id=None,
+        message_id="31",
+        text="Corrected text",
+        edited_at=edited_at,
+        author_id="21",
+        author_name="Example sender",
+    )
+    assert event.event_kind == EventKind.MESSAGE_EDITED
+    # The edit instance mints no native ref of its own: the original
+    # message's ID must keep binding uniquely to the original event.
+    assert event.source_native_ref is None
+    assert event.payload == {"text": "Corrected text"}
+    assert len(event.relations) == 1
+    relation = event.relations[0]
+    assert relation.relation_type == "edit"
+    assert relation.target_event_id is None
+    assert relation.target_fact is None
+    assert relation.target_native_ref == NativeRef("tg-bridge", SAMPLE_CHANNEL, "31")
+
+
+def test_fake_produces_edit_events_sharing_the_scheme():
+    fake = FakeTelegramAdapter("tg-fake")
+    event = fake.make_edit_event(target_native_id="44", text="Rewritten body")
+    assert event.event_kind == EventKind.MESSAGE_EDITED
+    assert event.event_id.startswith(f"telegram:tg-fake:{SAMPLE_CHANNEL}:44:edit:")
+    relation = event.relations[0]
+    assert relation.relation_type == "edit"
+    assert relation.target_native_ref == NativeRef("tg-fake", SAMPLE_CHANNEL, "44")
+
+
+def test_fake_produces_reaction_events_sharing_the_scheme():
+    fake = FakeTelegramAdapter("tg-fake")
+    event = fake.make_reaction_event(target_native_id="44", emoji="👍")
+    assert event.event_kind == EventKind.MESSAGE_REACTED
+    assert event.event_id == f"telegram:tg-fake:{SAMPLE_CHANNEL}:44:reaction:2:👍"
+    assert event.source_native_ref is None
+    relation = event.relations[0]
+    assert relation.relation_type == "reaction"
+    assert relation.key == "👍"
+    assert relation.target_native_ref == NativeRef("tg-fake", SAMPLE_CHANNEL, "44")
+
+
+async def test_bound_reaction_represents_the_event_natively(
+    renderer, bound_reaction_fact
+):
+    result = await render(
+        renderer, reaction_event(fact=bound_reaction_fact), target_channel=CHANNEL
+    )
+    assert result.payload == {
+        "reaction_native_ref": REACTION_TARGET_ID,
+        "reaction_emoji": "👍",
+    }
+    assert result.fallback_applied is None
+
+
+async def test_topic_scoped_reaction_fact_keeps_the_inline_description(
+    renderer, topic_scoped_reaction_fact
+):
+    # The outbound copy lives in a forum topic and core still binds its
+    # record for the chat-only route — native_channel_id names the bare
+    # chat and the binding compares no thread — so the route's own
+    # declared scope is what refuses the native render, and the reaction
+    # never lands on the topic message.
+    fact = topic_scoped_reaction_fact
+    assert fact.native_thread_id == "7"
+    result = await render(renderer, reaction_event(fact=fact), target_channel=CHANNEL)
+    assert "reaction_native_ref" not in result.payload
+    assert "reacted 👍" in result.payload["text"]
+    assert result.fallback_applied == "relation_reaction"
+
+
+async def test_strategy_fallback_never_renders_a_native_reaction(
+    renderer, bound_reaction_fact
+):
+    result = await render(
+        renderer,
+        reaction_event(fact=bound_reaction_fact),
+        delivery_strategy="fallback_text",
+        target_channel=CHANNEL,
+    )
+    assert "reaction_native_ref" not in result.payload
+    assert "reacted 👍" in result.payload["text"]
+    assert result.fallback_applied == "strategy_fallback_text"
+
+
+@pytest.mark.parametrize(
+    "fact",
+    [OUT_OF_SCOPE_FACT, None, WRONG_ADAPTER_FACT, WRONG_CHAT_FACT, MALFORMED_ID_FACT],
+)
+async def test_unresolved_reaction_keeps_the_inline_description(renderer, fact):
+    result = await render(
+        renderer, reaction_event((reaction_relation(fact),)), target_channel=CHANNEL
+    )
+    assert "reaction_native_ref" not in result.payload
+    assert "reacted 👍" in result.payload["text"]
+    assert result.fallback_applied == "relation_reaction"
+
+
+async def test_reaction_needs_to_be_the_event_only_relation(
+    renderer, bound_reaction_fact
+):
+    paired = reaction_event(
+        (
+            reaction_relation(bound_reaction_fact),
+            reaction_relation(bound_reaction_fact, key="🔥"),
+        )
+    )
+    result = await render(renderer, paired, target_channel=CHANNEL)
+    assert "reaction_native_ref" not in result.payload
+    assert "reacted 👍" in result.payload["text"]
+    threaded = reaction_event(
+        (
+            reaction_relation(bound_reaction_fact),
+            EventRelation(
+                relation_type="thread",
+                target_event_id="earlier",
+                target_native_ref=None,
+                key=None,
+                fallback_text="Earlier topic",
+            ),
+        )
+    )
+    result = await render(renderer, threaded, target_channel=CHANNEL)
+    assert "reaction_native_ref" not in result.payload
+
+
+async def test_only_reaction_events_render_a_native_reaction(
+    renderer, bound_reaction_fact
+):
+    # An authored message that merely carries a reaction relation keeps its
+    # body: a native reaction artifact cannot carry the text too.
+    event = replace_event(
+        message(),
+        relations=(reaction_relation(bound_reaction_fact),),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "reaction_native_ref" not in result.payload
+    assert "Hello from Matrix" in result.payload["text"]
+
+
+async def test_control_character_reaction_key_degrades_inline(
+    renderer, bound_reaction_fact
+):
+    result = await render(
+        renderer,
+        reaction_event((reaction_relation(bound_reaction_fact, key="👍\x07"),)),
+        target_channel=CHANNEL,
+    )
+    assert "reaction_native_ref" not in result.payload
+    assert "reacted" in result.payload["text"]
+
+
+@pytest.mark.parametrize("key", ["+1", "like", "thumbs up"])
+async def test_obvious_non_emoji_reaction_keys_degrade_inline(
+    renderer, bound_reaction_fact, key
+):
+    # An all-ASCII key is prose, not an emoji: no reaction emoji carries
+    # one, so the key keeps the inline description instead of becoming a
+    # wire-refused native reaction.
+    result = await render(
+        renderer,
+        reaction_event((reaction_relation(bound_reaction_fact, key=key),)),
+        target_channel=CHANNEL,
+    )
+    assert "reaction_native_ref" not in result.payload
+    assert f"reacted {key}" in result.payload["text"]
+    assert result.fallback_applied == "relation_reaction"
 
 
 async def test_fake_produced_ids_round_trip_as_native_reply_targets(renderer):

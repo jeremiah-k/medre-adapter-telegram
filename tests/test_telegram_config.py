@@ -5,7 +5,28 @@ import sys
 
 import pytest
 
-from medre.adapters.telegram.config import TelegramConfig
+from medre.adapters.telegram.config import TelegramConfig, parse_reaction_emoji
+
+
+def test_parse_reaction_emoji_accepts_emoji_shape_keys():
+    assert parse_reaction_emoji("👍") == "👍"
+    # A keycap sequence carries an ASCII digit plus non-ASCII format and
+    # combining characters, so it stays representable.
+    assert parse_reaction_emoji("1️⃣") == "1️⃣"
+    assert parse_reaction_emoji("👍🏿") == "👍🏿"
+
+
+def test_parse_reaction_emoji_refuses_keys_no_transport_can_represent():
+    for key in (
+        "",
+        "x" * 65,
+        "+1",
+        "like",
+        "thumbs up",
+        "👍\x07",
+    ):
+        with pytest.raises(ValueError):
+            parse_reaction_emoji(key)
 
 
 def test_registration_import_does_not_load_configuration_or_storage():
