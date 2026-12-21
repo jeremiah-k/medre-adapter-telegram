@@ -37,6 +37,7 @@ from medre.core.rendering.renderer import RenderingResult
 
 from medre.adapters.telegram.adapter import (
     FETCH_ATTEMPT_TRACK_LIMIT,
+    PHOTO_MAX_BYTES,
     AttachmentFetchRefused,
     TelegramAdapter,
     delivery_attachment,
@@ -998,9 +999,129 @@ async def test_fake_delivers_retained_attachments_through_the_seam():
         render_result(payload=attachment_payload(retained_descriptor(), caption="doc"))
     )
     content.load_for_event.assert_awaited_once()
-    assert fake.sent_attachments == [(int(PLAIN), None, "file", "notes.txt", 5)]
+    assert fake.sent_attachments == [
+        (int(PLAIN), None, "file", "notes.txt", 5, "document")
+    ]
     assert result.native_message_id == "1"
     assert result.native_channel_id == PLAIN
+
+
+async def test_fake_records_the_wire_method_the_real_session_would_call():
+    """The photo/document choice rides the shared eligibility helper.
+
+    Under the same descriptor and byte conditions the real session routes
+    through ``sendPhoto``/``sendDocument``, so the fake records the same
+    wire method: a within-limits image as a photo, an image the source
+    never dimensioned — and one past the sendPhoto byte ceiling — as a
+    document, which preserves the bytes exactly.
+    """
+    ref = "sha256:" + "a" * 64
+    content = SimpleNamespace(
+        load_for_event=AsyncMock(
+            side_effect=[
+                StoredAttachmentContent(content_ref=ref, size_bytes=3, data=b"png"),
+                StoredAttachmentContent(content_ref=ref, size_bytes=3, data=b"png"),
+                StoredAttachmentContent(
+                    content_ref=ref,
+                    size_bytes=PHOTO_MAX_BYTES + 1,
+                    data=b"x" * (PHOTO_MAX_BYTES + 1),
+                ),
+            ]
+        )
+    )
+    fake = build_fake(attachments=attachment_seam(content=content))
+
+    def image_payload(**extra):
+        descriptor = AttachmentDescriptor(
+            kind="image",
+            filename="pic.jpg",
+            mime_type="image/jpeg",
+            size_bytes=extra.pop("size_bytes", 3),
+            content_ref="sha256:" + "a" * 64,
+            **extra,
+        )
+        return attachment_payload(descriptor)
+
+    await fake.deliver(render_result(payload=image_payload(width=100, height=60)))
+    await fake.deliver(render_result(payload=image_payload()))
+    await fake.deliver(
+        render_result(
+            payload=image_payload(width=100, height=60, size_bytes=PHOTO_MAX_BYTES + 1)
+        )
+    )
+    assert [record[5] for record in fake.sent_attachments] == [
+        "photo",
+        "document",
+        "document",
+    ]
+    # The recorded byte length is the measured stored length every time,
+    # not the declared size.
+    assert [record[4] for record in fake.sent_attachments] == [
+        3,
+        3,
+        PHOTO_MAX_BYTES + 1,
+    ]
+
+
+async def test_fake_records_the_shared_upload_name_fallback():
+    """An undeclared filename falls back exactly as the wire upload would."""
+
+    async def load(event_id, content_ref):
+        return StoredAttachmentContent(content_ref=content_ref, size_bytes=1, data=b"x")
+
+    seam = attachment_seam(content=SimpleNamespace(load_for_event=load))
+    fake = build_fake(attachments=seam)
+
+    def unnamed_payload(kind):
+        descriptor = AttachmentDescriptor(
+            kind=kind,
+            mime_type="application/octet-stream" if kind == "file" else "image/jpeg",
+            size_bytes=1,
+            content_ref="sha256:" + "a" * 64,
+        )
+        return attachment_payload(descriptor)
+
+    await fake.deliver(render_result(payload=unnamed_payload("image")))
+    await fake.deliver(render_result(payload=unnamed_payload("file")))
+    assert [record[3] for record in fake.sent_attachments] == [
+        "image.jpg",
+        "attachment",
+    ]
+
+
+async def test_fake_holds_one_transfer_permit_across_the_load():
+    held = {}
+
+    async def load_for_event(event_id, content_ref):
+        held["permits_free"] = seam.permits._semaphore._value
+        return StoredAttachmentContent(
+            content_ref=content_ref, size_bytes=5, data=b"bytes"
+        )
+
+    seam = attachment_seam(content=SimpleNamespace(load_for_event=load_for_event))
+    fake = build_fake(attachments=seam)
+    await fake.deliver(render_result())
+    assert held["permits_free"] == 0
+    assert seam.permits._semaphore._value == 1
+
+
+async def test_fake_permit_refusal_is_transient_and_records_nothing():
+    """A refused permit classifies like the real adapter and commits nothing."""
+    seam = attachment_seam()
+    seam.permits.close()
+    fake = build_fake(attachments=seam)
+    with pytest.raises(AdapterSendError) as error:
+        await fake.deliver(render_result())
+    assert error.value.transient is True
+    assert fake.sent_attachments == []
+
+
+def test_fake_rejects_an_unparseable_allowlist_at_construction():
+    # The real adapter validates every allowlist address at configuration
+    # time; the fake refuses the same scope at construction instead of
+    # failing a delivery with a raw parser error later.
+    with pytest.raises(ValueError):
+        FakeTelegramAdapter("tg", ("not-an-address",))
 
 
 async def test_fake_transfer_deadline_is_transient():
@@ -1022,6 +1143,8 @@ async def test_fake_transfer_deadline_is_transient():
     with pytest.raises(AdapterSendError) as error:
         await fake.deliver(render_result())
     assert error.value.transient is True
+    # The deadline cancelled the load, so the fake recorded no attachment.
+    assert fake.sent_attachments == []
 
 
 async def test_fake_refuses_unavailable_descriptors_and_foreign_payloads():
@@ -1035,12 +1158,15 @@ async def test_fake_refuses_unavailable_descriptors_and_foreign_payloads():
         await fake.deliver(
             render_result(payload={"text": "", "attachment": {}, "x": 1})
         )
+    # Every refusal above raised before the transaction could commit.
+    assert fake.sent_attachments == []
 
 
 async def test_fake_delivery_requires_the_runtime_seam():
     fake = build_fake(attachments=None)
     with pytest.raises(AdapterPermanentError):
         await fake.deliver(render_result())
+    assert fake.sent_attachments == []
 
 
 def test_fake_makes_declared_and_unavailable_file_events():

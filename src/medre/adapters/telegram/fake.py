@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from itertools import count
+from typing import cast
 
 from medre.core.contracts import (
     AdapterContext,
@@ -18,17 +19,22 @@ from medre.core.contracts import (
 from medre.core.contracts.typing import TypingUpdate
 from medre.core.events.canonical import CanonicalEvent, NativeRef
 from medre.core.events.kinds import EventKind
-from medre.core.ingress.content import AttachmentContentUnavailableError
+from medre.core.ingress.content import (
+    AttachmentContentUnavailableError,
+    AttachmentTransferPermitTimeoutError,
+)
 from medre.core.rendering.renderer import RenderingResult
 
 from .adapter import (
     TYPING_ACTION_SECONDS,
+    attachment_upload_name,
     delivery_attachment,
     delivery_destination,
     delivery_reply_fallback,
     delivery_text,
     native_reaction,
     native_reply_id,
+    photo_eligible,
 )
 from .config import SAMPLE_CHANNEL, parse_address
 from .events import edit_event, fake_event, file_event, reaction_event
@@ -58,6 +64,12 @@ class FakeTelegramAdapter(AdapterContract):
         self, adapter_id: str, chat_allowlist: tuple[str, ...] = (SAMPLE_CHANNEL,)
     ) -> None:
         super().__init__()
+        # The real adapter validates every allowlist address through the
+        # same parser at configuration time, so the fake refuses an
+        # unparseable scope at construction instead of failing a delivery
+        # with a raw parser error later.
+        for address in chat_allowlist:
+            parse_address(address)
         self.adapter_id = adapter_id
         self._capabilities = CAPABILITIES
         self.chat_allowlist = chat_allowlist
@@ -68,9 +80,10 @@ class FakeTelegramAdapter(AdapterContract):
         # arguments: (chat, message id, emoji).
         self.sent_reactions: list[tuple[int, int, str]] = []
         # One entry per delivered attachment: (chat, topic or None, kind,
-        # filename, byte length) — the same budget gates as the real
+        # filename, byte length, wire method) — the same budget gates, the
+        # same upload name, and the same photo/document choice as the real
         # adapter, without the wire upload.
-        self.sent_attachments: list[tuple[int, int | None, str, str, int]] = []
+        self.sent_attachments: list[tuple[int, int | None, str, str, int, str]] = []
 
     async def send_typing(self, update: TypingUpdate) -> None:
         """Record the native chat action the real adapter would send."""
@@ -91,12 +104,7 @@ class FakeTelegramAdapter(AdapterContract):
             return
         if update.timeout_seconds < TYPING_ACTION_SECONDS:
             return
-        try:
-            chat, topic = parse_address(update.target.channel_id)
-        except ValueError:
-            raise AdapterPermanentError(
-                "Telegram typing destination must be an allowed chat or topic"
-            ) from None
+        chat, topic = parse_address(update.target.channel_id)
         self.sent_typing.append((chat, topic))
 
     async def start(self, ctx: AdapterContext) -> None:
@@ -226,21 +234,43 @@ class FakeTelegramAdapter(AdapterContract):
                 async with seam.permits.acquire():
                     async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
                         stored = await seam.content.load_for_event(
-                            result.event_id, descriptor.content_ref
+                            result.event_id,
+                            # delivery_attachment proved the descriptor
+                            # retained, and retained content always carries
+                            # its ref.
+                            cast("str", descriptor.content_ref),
                         )
             except AttachmentContentUnavailableError as exc:
                 raise AdapterPermanentError(
                     f"Telegram attachment content is unavailable ({exc.reason})"
                 ) from None
+            except AttachmentTransferPermitTimeoutError as exc:
+                raise AdapterSendError(
+                    "Telegram attachment transfer permit was unavailable"
+                ) from exc
             except TimeoutError:
                 raise AdapterSendError(
                     "Telegram attachment transfer exceeded its deadline"
                 ) from None
-            filename = descriptor.filename or (
-                "image.jpg" if descriptor.kind == "image" else "attachment"
+            # The load succeeded, so the fake commits the one record of the
+            # transaction here, exactly where the real adapter would have
+            # accepted the wire upload: every failure path above raises
+            # before anything is recorded.
+            wire_method = (
+                "photo"
+                if descriptor.kind == "image"
+                and photo_eligible(descriptor, stored.data)
+                else "document"
             )
             self.sent_attachments.append(
-                (chat, topic, descriptor.kind, filename, len(stored.data))
+                (
+                    chat,
+                    topic,
+                    descriptor.kind,
+                    attachment_upload_name(descriptor),
+                    len(stored.data),
+                    wire_method,
+                )
             )
             return AdapterHandoffResult(
                 native_message_id=_next_native_id(self.adapter_id),
