@@ -781,7 +781,11 @@ class TelegramAdapter(AdapterContract):
         descriptor, caption, reply_message_id, _reply_fallback_text = (
             delivery_attachment(result)
         )
-        if self._session is None or not self._accepting:
+        # Bound once before the awaits: stop() can null the session while
+        # the permit or the load is in flight, and a dereference after
+        # that would raise an unclassified AttributeError.
+        session = self._session
+        if session is None or not self._accepting:
             raise AdapterSendError("Telegram session is unavailable")
         ctx = self.ctx
         seam = ctx.attachments if ctx is not None else None
@@ -791,13 +795,15 @@ class TelegramAdapter(AdapterContract):
             )
         provenance = result.attempt_provenance
         sink = ctx.report_delivery_feedback if ctx is not None else None
+        upload_started = False
         try:
             async with seam.permits.acquire():
                 async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
                     stored = await seam.content.load_for_event(
                         result.event_id, descriptor.content_ref
                     )
-                    sent = await self._session.send_attachment(
+                    upload_started = True
+                    sent = await session.send_attachment(
                         chat,
                         topic,
                         descriptor,
@@ -817,7 +823,11 @@ class TelegramAdapter(AdapterContract):
         except asyncio.CancelledError:
             # The wire call may have accepted the request before
             # cancellation; core accepts exact-attempt terminal feedback
-            # while in_progress.
+            # while in_progress. A cancellation before the upload started
+            # sent nothing, so the attempt stays replayable and the
+            # cancellation propagates without terminal feedback.
+            if not upload_started:
+                raise
             if provenance is not None and sink is not None:
                 try:
                     async with asyncio.timeout(1.0):
@@ -839,8 +849,16 @@ class TelegramAdapter(AdapterContract):
                         )
             raise
         except TimeoutError:
-            raise AdapterSendError(
-                "Telegram attachment transfer exceeded its deadline"
+            # The policy deadline can cut the load or the upload. Only an
+            # upload that already started carries acceptance uncertainty:
+            # core must not replay an attempt Telegram may have accepted.
+            if not upload_started:
+                raise AdapterSendError(
+                    "Telegram attachment transfer exceeded its deadline"
+                ) from None
+            raise AdapterPermanentError(
+                "Telegram attachment acceptance is unknown after the transfer "
+                "deadline; inspect the chat before replay"
             ) from None
         if (
             sent.message.chat.id != chat

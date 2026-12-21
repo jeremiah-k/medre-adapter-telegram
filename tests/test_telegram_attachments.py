@@ -838,6 +838,58 @@ async def test_deliver_transfer_deadline_is_transient():
     session.send_attachment.assert_not_awaited()
 
 
+async def test_deliver_transfer_deadline_during_send_is_permanent():
+    """A deadline that cuts the upload itself leaves acceptance unknown.
+
+    Telegram may have accepted the upload before the cancellation, so
+    core must not replay the attempt: the failure stays terminal even
+    though the same deadline is transient while only the load runs.
+    """
+
+    async def slow_send(*args, **kwargs):
+        await asyncio.sleep(0.2)
+        raise AssertionError("the deadline must cancel the upload")
+
+    policy = AttachmentPolicyState(
+        enabled=True, max_attachment_bytes=TEN_MIB, transfer_timeout_seconds=0.05
+    )
+    seam = AttachmentRuntimeSeam(
+        policy=policy,
+        permits=AttachmentTransferPermits(
+            max_concurrent=1, acquire_timeout_seconds=1.0
+        ),
+        content=SimpleNamespace(
+            load_for_event=AsyncMock(
+                side_effect=lambda event_id, ref: StoredAttachmentContent(
+                    content_ref=ref, size_bytes=5, data=b"bytes"
+                )
+            )
+        ),
+    )
+    session = SimpleNamespace(send_attachment=AsyncMock(side_effect=slow_send))
+    adapter, _ = build_adapter(attachments=seam, session=session)
+    with pytest.raises(AdapterPermanentError):
+        await adapter.deliver(render_result())
+
+
+async def test_deliver_cancellation_before_the_upload_stays_replayable():
+    """A cancellation during the load sent nothing and must stay replayable.
+
+    No terminal "acceptance unknown" feedback may reach the checkpoint
+    while only the permit or the load was interrupted.
+    """
+
+    async def cancelled_load(event_id, content_ref):
+        raise asyncio.CancelledError
+
+    seam = attachment_seam(content=SimpleNamespace(load_for_event=cancelled_load))
+    session = SimpleNamespace(send_attachment=AsyncMock())
+    adapter, _ = build_adapter(attachments=seam, session=session)
+    with pytest.raises(asyncio.CancelledError):
+        await adapter.deliver(render_result())
+    session.send_attachment.assert_not_awaited()
+
+
 async def test_unavailable_content_refuses_delivery_permanently():
     def make_content(reason):
         return SimpleNamespace(
