@@ -15,8 +15,6 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from aiogram.exceptions import TelegramNetworkError
-from aiogram.types import VideoNote
 from medre.core.contracts import (
     AdapterContext,
     AdapterPermanentError,
@@ -51,7 +49,6 @@ from medre.adapters.telegram.config import (
 )
 from medre.adapters.telegram.fake import FakeTelegramAdapter
 from medre.adapters.telegram.profile import CAPABILITIES
-from medre.adapters.telegram.session import TelegramSession
 
 PLAIN = SAMPLE_CHANNEL
 START = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
@@ -259,8 +256,11 @@ def video_note(**overrides):
     return SimpleNamespace(**fields)
 
 
+@pytest.mark.sdk
 def test_video_note_stub_carries_the_real_aiogram_field_set():
     """The stub mirrors the installed model, so a renamed field breaks the pin."""
+    from aiogram.types import VideoNote
+
     assert set(video_note().__dict__) == set(VideoNote.model_fields)
 
 
@@ -472,7 +472,10 @@ async def test_a_full_ledger_evicts_the_oldest_entry_instead_of_resetting():
     assert len(adapter._fetch_attempts) == FETCH_ATTEMPT_TRACK_LIMIT
 
 
+@pytest.mark.sdk
 async def test_aiogram_network_errors_retry_and_admission_clears_the_ledger():
+    from aiogram.exceptions import TelegramNetworkError
+
     session = SimpleNamespace(
         fetch_attachment=AsyncMock(
             side_effect=[
@@ -743,6 +746,8 @@ def real_signature_session():
     real binding raises TypeError the moment the caller and the session
     signature diverge.
     """
+    from medre.adapters.telegram.session import TelegramSession
+
     bot = SimpleNamespace(
         send_document=AsyncMock(return_value=wire_message()),
         send_photo=AsyncMock(return_value=wire_message()),
@@ -753,6 +758,7 @@ def real_signature_session():
     return session
 
 
+@pytest.mark.sdk
 async def test_deliver_sends_through_the_real_session_signature():
     session = real_signature_session()
     adapter, _ = build_adapter(attachments=content_seam(), session=session)
