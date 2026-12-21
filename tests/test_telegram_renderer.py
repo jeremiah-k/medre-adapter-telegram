@@ -1373,6 +1373,30 @@ async def test_caption_budget_is_the_telegram_caption_limit(renderer):
     assert result.truncated is True
 
 
+async def test_unavailable_caption_keeps_the_text_budget(renderer):
+    event = file_event(
+        {
+            "text": "x" * 2_000,
+            "attachment": {
+                "kind": "file",
+                "filename": "notes.txt",
+                "size_bytes": 12345,
+                "unavailable_reason": "oversized",
+            },
+        }
+    )
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    # An unavailable descriptor renders as plain text, so the caption
+    # bound must not truncate it to the 1024-character media caption limit.
+    assert "attachment" not in result.payload
+    assert len(result.payload["text"]) > 1_024
+    assert result.truncated is False
+
+
 async def test_file_reply_renders_the_native_reply_pair(renderer):
     relation = reply_relation(replace_event(BOUND_FACT, native_thread_id=None))
     event = file_event(

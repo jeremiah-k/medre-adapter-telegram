@@ -351,10 +351,13 @@ class TelegramRenderer:
                 raise ValueError(f"Invalid relay_prefix: {prefix_formatting_error}")
             text = rendered_prefix + text
 
-        # Media captions carry their own Bot API bound (1024 characters),
-        # tighter than the 4096-character message budget.
+        # A retained attachment carries its caption on the media call,
+        # which enforces the tighter Bot API caption bound (1024
+        # characters, tighter than the 4096-character message budget);
+        # an unavailable descriptor renders as plain text and keeps the
+        # full message budget.
         char_bound = (
-            CAPTION_CHARS_LIMIT if file_descriptor is not None else TEXT_CHARS_LIMIT
+            CAPTION_CHARS_LIMIT if attachment_state == "retained" else TEXT_CHARS_LIMIT
         )
         selected_max_text_chars = (
             ctx.max_text_chars if ctx.max_text_chars is not None else char_bound
