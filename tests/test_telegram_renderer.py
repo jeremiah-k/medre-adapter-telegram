@@ -518,6 +518,22 @@ async def test_oversized_bound_body_yields_bytes_to_the_fallback_wrapper(rendere
     assert result.metadata["reply_fallback_truncated"] is True
 
 
+async def test_budget_below_the_fallback_wrapper_rejects_the_bound_reply(renderer):
+    renderer._configs[TARGET] = replace(renderer._configs[TARGET], relay_prefix="")
+    event = file_event(
+        {"text": "", "attachment": retained_descriptor_payload()},
+        relations=(reply_relation(),),
+    )
+    # The degraded re-send for a refused reply target carries the fixed
+    # wrapper alone, so a budget smaller than that wrapper can never
+    # deliver the bound reply in budget: the renderer rejects the payload
+    # instead of emitting an empty caption that grows past the budget.
+    with pytest.raises(ValueError, match="reply fallback wrapper"):
+        await render(renderer, event, max_text_chars=8, target_channel=CHANNEL)
+    with pytest.raises(ValueError, match="reply fallback wrapper"):
+        await render(renderer, event, max_text_bytes=8, target_channel=CHANNEL)
+
+
 async def test_unrepresented_relations_still_report_their_fallback(renderer):
     thread_relation = EventRelation(
         relation_type="thread",

@@ -383,11 +383,23 @@ class TelegramRenderer:
             wrapper = REPLY_FALLBACK_TEMPLATE.format(quote="", text="")
             wrapper_chars = len(wrapper)
             wrapper_bytes = len(wrapper.encode("utf-8"))
-            body_char_budget = max(0, max_text_chars - wrapper_chars)
+            if max_text_chars < wrapper_chars or (
+                ctx.max_text_bytes is not None and ctx.max_text_bytes < wrapper_bytes
+            ):
+                # The degraded re-send for a refused reply target carries
+                # the fixed wrapper alone; a budget smaller than that can
+                # never deliver the bound reply in budget, so the payload
+                # is rejected instead of emitting a caption that grows
+                # past the budget on degradation.
+                raise ValueError(
+                    "Telegram text budget leaves no room for the reply "
+                    "fallback wrapper"
+                )
+            body_char_budget = max_text_chars - wrapper_chars
             body_byte_budget = (
                 None
                 if ctx.max_text_bytes is None
-                else max(0, ctx.max_text_bytes - wrapper_bytes)
+                else ctx.max_text_bytes - wrapper_bytes
             )
         else:
             body_char_budget = max_text_chars
