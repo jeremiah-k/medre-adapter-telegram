@@ -49,7 +49,7 @@ FILE_TOO_BIG = "file is too big"
 # height sum to at most 10000 pixels at a width/height ratio between
 # 1/20 and 20; sendDocument accepts 50 MB and preserves the bytes
 # exactly, so retained images outside the photo limits travel as
-# documents.
+# documents — as do images whose dimensions the source never declared.
 PHOTO_MAX_BYTES = 10 * 1024 * 1024
 PHOTO_MAX_DIMENSION_SUM = 10_000
 PHOTO_MAX_RATIO = 20
@@ -58,14 +58,16 @@ PHOTO_MAX_RATIO = 20
 def _photo_eligible(descriptor, data: bytes) -> bool:
     """Whether an image fits Telegram's sendPhoto size and dimension limits.
 
-    Source-declared dimensions are checked when usable; unknown or
-    degenerate dimensions leave only the byte bound.
+    Both dimensions must be declared and within the geometry bounds;
+    absent or degenerate dimensions cannot prove the image fits the
+    photo geometry, so it travels as a document, which preserves the
+    bytes exactly and has no geometry bounds.
     """
     if len(data) > PHOTO_MAX_BYTES:
         return False
     width, height = descriptor.width, descriptor.height
     if not width or not height:
-        return True
+        return False
     if width + height > PHOTO_MAX_DIMENSION_SUM:
         return False
     return max(width, height) / min(width, height) <= PHOTO_MAX_RATIO
@@ -306,12 +308,13 @@ class TelegramSession:
 
         Images within Telegram's photo limits travel through
         ``sendPhoto``; every other descriptor kind — and images outside
-        the photo size or dimension bounds — travels through
-        ``sendDocument``, which preserves the bytes exactly and carries
-        the source filename. The caption rides the media call's own
-        caption field (0-1024 characters, enforced by the shared
-        delivery gate), replies bind with the same chat-scoped
-        ``ReplyParameters`` as text sends, and a deleted reply target
+        the photo size or dimension bounds, or without declared
+        dimensions — travels through ``sendDocument``, which preserves
+        the bytes exactly and carries the source filename. The caption
+        rides the media call's own caption field (0-1024 characters,
+        enforced by the shared delivery gate), replies bind with the
+        same chat-scoped ``ReplyParameters`` as text sends, and a
+        deleted reply target
         degrades to one standalone re-send that composes the budgeted
         ``reply_fallback_text`` into the caption in the renderer's
         inline ``[replying to: ...]`` shape so the delivered media

@@ -2202,6 +2202,8 @@ async def test_send_attachment_routes_images_to_the_photo_method(bot):
         kind="image",
         mime_type="image/png",
         size_bytes=11,
+        width=100,
+        height=60,
         content_ref="sha256:" + "c" * 64,
     )
     outcome = await session.send_attachment(
@@ -2265,7 +2267,21 @@ async def test_send_attachment_routes_out_of_limit_images_to_the_document_method
         CHAT, TOPIC, stretched, b"x", "", timeout_seconds=60.0
     )
 
-    assert bot.send_document.await_count == 3
+    # A tiny image whose dimensions the source never declared (for
+    # example a 12000x1 strip) cannot prove it fits the photo geometry,
+    # so it travels as a document instead of risking a permanent
+    # sendPhoto refusal.
+    undeclared = AttachmentDescriptor(
+        kind="image",
+        mime_type="image/png",
+        size_bytes=900,
+        content_ref="sha256:" + "f" * 64,
+    )
+    await session.send_attachment(
+        CHAT, TOPIC, undeclared, b"x", "", timeout_seconds=60.0
+    )
+
+    assert bot.send_document.await_count == 4
     bot.send_photo.assert_not_awaited()
 
 
@@ -2359,6 +2375,9 @@ async def test_send_attachment_refusals_stay_terminal(bot):
         await session.send_attachment(
             CHAT, TOPIC, descriptor, b"x", "", timeout_seconds=60.0
         )
+    # The raised class alone would accept a permanent subclass, so the
+    # transport-directed delay must also stay retryable.
+    assert retry.value.transient is True
     assert retry.value.retry_after_seconds == 7
 
     bot.send_document.side_effect = TelegramBadRequest(
