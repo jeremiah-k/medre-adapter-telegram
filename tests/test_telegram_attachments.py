@@ -638,6 +638,25 @@ async def test_album_members_admit_one_event_each():
     assert second_kwargs["attachment"].data == b"two"
 
 
+async def test_stop_race_during_ingress_raises_without_admitting():
+    """A session nulled mid-admission refuses without acknowledging.
+
+    The guard raises before the decode runs, so nothing is admitted; the
+    poll loop advances its offset only after the callback returns, so the
+    update stays pending for redelivery rather than being acknowledged.
+    """
+    adapter, admit = build_adapter(attachments=attachment_seam(), session=None)
+    with pytest.raises(RuntimeError):
+        await adapter._on_update(
+            SimpleNamespace(
+                edited_message=None,
+                message_reaction=None,
+                message=media_message(document=document()),
+            )
+        )
+    assert admit.await_count == 0
+
+
 # ---------------------------------------------------------------------------
 # Outbound delivery through the seam
 # ---------------------------------------------------------------------------
