@@ -54,7 +54,10 @@ TYPING_ACTION_SECONDS = 5.0
 # One update admission may retry a transiently failed attachment fetch
 # through the poll loop's redelivery; past this budget the event admits
 # with the honest ``fetch_exhausted`` descriptor instead of wedging the
-# poll on a file that never returns.
+# poll on a file that never returns. The ledger holds at most
+# FETCH_ATTEMPT_TRACK_LIMIT events: a terminal admission retires the
+# event's entry, and at the cap the least-recently attempted entry is
+# evicted — a full ledger never resets the budgets it still holds.
 FETCH_ATTEMPT_BUDGET = 3
 FETCH_ATTEMPT_TRACK_LIMIT = 256
 
@@ -675,11 +678,15 @@ class TelegramAdapter(AdapterContract):
             # never advanced its offset, so it re-fetches and re-admits.
             attempts = self._fetch_attempts.get(event.event_id, 0) + 1
             if attempts < FETCH_ATTEMPT_BUDGET:
-                if len(self._fetch_attempts) >= FETCH_ATTEMPT_TRACK_LIMIT:
-                    self._fetch_attempts.clear()
+                # Re-inserting keeps the dict's insertion order as
+                # recency, so the cap evicts the least-recently attempted
+                # event one entry at a time instead of resetting the
+                # budget of every event the ledger still holds.
+                self._fetch_attempts.pop(event.event_id, None)
+                while len(self._fetch_attempts) >= FETCH_ATTEMPT_TRACK_LIMIT:
+                    self._fetch_attempts.pop(next(iter(self._fetch_attempts)))
                 self._fetch_attempts[event.event_id] = attempts
                 raise
-            self._fetch_attempts.pop(event.event_id, None)
             await self._admit_without_bytes(
                 event, declared, "fetch_exhausted", provenance
             )
@@ -703,6 +710,9 @@ class TelegramAdapter(AdapterContract):
             )
         except DuplicateEventError:
             pass
+        # A terminal admission retires the event's ledger entry, so a
+        # later redelivery of the same event starts with a fresh budget.
+        self._fetch_attempts.pop(event.event_id, None)
 
     async def _admit_without_bytes(
         self,
@@ -718,6 +728,7 @@ class TelegramAdapter(AdapterContract):
             await self.admit_inbound(replace_event(event, payload=payload), provenance)
         except DuplicateEventError:
             pass
+        self._fetch_attempts.pop(event.event_id, None)
 
     async def _deliver_attachment(
         self,

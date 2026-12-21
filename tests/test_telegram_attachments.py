@@ -37,6 +37,7 @@ from medre.core.ingress.content import (
 from medre.core.rendering.renderer import RenderingResult
 
 from medre.adapters.telegram.adapter import (
+    FETCH_ATTEMPT_TRACK_LIMIT,
     AttachmentFetchRefused,
     TelegramAdapter,
     delivery_attachment,
@@ -411,6 +412,63 @@ async def test_transient_fetch_failures_retry_then_admit_fetch_exhausted():
     (event, _), kwargs = admit_calls(admit)[-1]
     assert kwargs == {"attachment": None}
     assert event.payload["attachment"]["unavailable_reason"] == "fetch_exhausted"
+
+
+async def test_successful_admission_clears_the_retry_ledger():
+    session = SimpleNamespace(
+        fetch_attachment=AsyncMock(side_effect=[OSError("network down"), b"hello"])
+    )
+    adapter, admit = build_adapter(
+        attachments=attachment_seam(),
+        session=session,
+    )
+    update = SimpleNamespace(
+        edited_message=None,
+        message_reaction=None,
+        message=media_message(document=document(size=None)),
+    )
+    with pytest.raises(OSError):
+        await adapter._on_update(update)
+    assert adapter._fetch_attempts == {f"telegram:tg:{PLAIN}:61": 1}
+    await adapter._on_update(update)
+    assert adapter._fetch_attempts == {}
+    (event, _), kwargs = admit_calls(admit)[-1]
+    assert kwargs["attachment"].data == b"hello"
+
+
+async def test_a_full_ledger_evicts_the_oldest_entry_instead_of_resetting():
+    session = SimpleNamespace(
+        fetch_attachment=AsyncMock(side_effect=OSError("network down"))
+    )
+    adapter, _ = build_adapter(
+        attachments=attachment_seam(),
+        session=session,
+    )
+
+    def failing_update(message_id):
+        return SimpleNamespace(
+            edited_message=None,
+            message_reaction=None,
+            message=media_message(
+                message_id=message_id,
+                document=document(file_id=f"doc-{message_id}"),
+            ),
+        )
+
+    for message_id in range(FETCH_ATTEMPT_TRACK_LIMIT):
+        with pytest.raises(OSError):
+            await adapter._on_update(failing_update(message_id))
+    oldest = f"telegram:tg:{PLAIN}:0"
+    second = f"telegram:tg:{PLAIN}:1"
+    assert len(adapter._fetch_attempts) == FETCH_ATTEMPT_TRACK_LIMIT
+    assert adapter._fetch_attempts[oldest] == 1
+    # One more transient attempt evicts only the least-recently attempted
+    # entry; every other event keeps its own budget.
+    with pytest.raises(OSError):
+        await adapter._on_update(failing_update(FETCH_ATTEMPT_TRACK_LIMIT))
+    assert oldest not in adapter._fetch_attempts
+    assert adapter._fetch_attempts[second] == 1
+    assert len(adapter._fetch_attempts) == FETCH_ATTEMPT_TRACK_LIMIT
 
 
 async def test_duplicate_file_message_admission_is_idempotent():
