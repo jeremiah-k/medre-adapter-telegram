@@ -27,6 +27,11 @@ CONFLICT = (
 # plus body within the character cap by construction.
 REPLY_FALLBACK_TEMPLATE = "[replying to: {quote}] {text}"
 
+# One Bot API media caption carries at most 1024 characters; the renderer
+# budgets prefix plus caption against this bound and the delivery gate
+# refuses anything longer instead of truncating silently.
+CAPTION_CHARS_LIMIT = 1_024
+
 
 def parse_message_id(value: object) -> int:
     """Read one canonical positive Telegram message ID string."""

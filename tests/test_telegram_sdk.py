@@ -30,17 +30,93 @@ PLAIN = str(CHAT)
 def bot(monkeypatch):
     from medre.adapters.telegram import session
 
+    async def no_stream(url=None, timeout=30, chunk_size=65536, raise_for_status=True):
+        return
+        yield b""
+
     fake = SimpleNamespace(
+        token="example-secret",
         get_me=AsyncMock(return_value=SimpleNamespace(id=99)),
         get_webhook_info=AsyncMock(return_value=SimpleNamespace(url="")),
         get_updates=AsyncMock(side_effect=lambda **_: None),
         send_message=AsyncMock(),
         send_chat_action=AsyncMock(),
         set_message_reaction=AsyncMock(),
-        session=SimpleNamespace(close=AsyncMock()),
+        get_file=AsyncMock(),
+        send_document=AsyncMock(),
+        send_photo=AsyncMock(),
+        session=SimpleNamespace(
+            close=AsyncMock(),
+            api=SimpleNamespace(
+                file_url=lambda token, path: f"https://file.example/{path}"
+            ),
+            stream_content=no_stream,
+        ),
     )
     monkeypatch.setattr(session, "Bot", lambda _token: fake)
     return fake
+
+
+def media_update(
+    update_id, *, chat=PLAIN, topic=None, caption=None, document=None, photo=None
+):
+    from aiogram.types import Update
+
+    message = {
+        "message_id": update_id,
+        "chat": {"id": chat, "type": "supergroup"},
+        "date": int(datetime.now(UTC).timestamp()),
+        "from": {"id": 13, "is_bot": False, "first_name": "Example sender"},
+        "is_topic_message": topic is not None,
+        "message_thread_id": topic,
+    }
+    if caption is not None:
+        message["caption"] = caption
+    if document is not None:
+        message["document"] = document
+    if photo is not None:
+        message["photo"] = photo
+    return Update.model_validate({"update_id": update_id, "message": message})
+
+
+DOCUMENT_WIRE = {
+    "file_name": "notes.txt",
+    "mime_type": "text/plain",
+    "file_size": 5,
+    "file_id": "doc-file-id",
+    "file_unique_id": "unique-doc",
+}
+
+
+def attachment_seam_sdk(max_bytes=1_048_576):
+    from medre.core.ingress import (
+        AttachmentPolicyState,
+        AttachmentRuntimeSeam,
+        AttachmentTransferPermits,
+    )
+
+    return AttachmentRuntimeSeam(
+        policy=AttachmentPolicyState(
+            enabled=True,
+            max_attachment_bytes=max_bytes,
+            transfer_timeout_seconds=5.0,
+        ),
+        permits=AttachmentTransferPermits(
+            max_concurrent=1, acquire_timeout_seconds=1.0
+        ),
+        content=AsyncMock(),
+    )
+
+
+def telegram_file(path="documents/file_1.txt"):
+    from aiogram.types import File
+
+    return File(
+        file_id="doc-file-id",
+        file_unique_id="unique-doc",
+        file_size=5,
+        file_path=path,
+    )
 
 
 def context(**kwargs):
@@ -1897,3 +1973,298 @@ async def test_inbound_external_reply_targets_another_forum_topic(bot):
         )
     finally:
         await adapter.stop()
+
+
+# ---------------------------------------------------------------------------
+# Attachment leg: bounded fetch, media delivery, and the SDK wire
+# ---------------------------------------------------------------------------
+
+
+def make_session(bot):
+    import logging
+
+    from medre.adapters.telegram.session import TelegramSession
+
+    return TelegramSession("example-secret", logging.getLogger(__name__))
+
+
+async def test_media_gate_admits_file_updates_and_drops_medialess_messages(bot):
+    from medre.adapters.telegram.session import carries_media
+
+    session = make_session(bot)
+    seen = []
+
+    async def on_update(update):
+        seen.append(update)
+
+    await session._admit_update(media_update(81, document=DOCUMENT_WIRE), on_update)
+    assert seen and seen[0].message.document.file_id == "doc-file-id"
+    seen.clear()
+    await session._admit_update(media_update(82), on_update)
+    assert seen == []
+    assert carries_media(media_update(83, document=DOCUMENT_WIRE).message)
+
+
+async def test_document_update_admits_attachment_bytes_end_to_end(bot):
+    from hashlib import sha256 as sha256_hex
+
+    from medre.core.events import EventKind
+    from medre.core.ingress.types import AdmissionResult, InboundAttachmentContent
+
+    bot.get_file.return_value = telegram_file()
+    streams = []
+
+    async def stream(url=None, timeout=30, chunk_size=65536, raise_for_status=True):
+        streams.append(url)
+        yield b"hel"
+        yield b"lo"
+
+    bot.session.stream_content = stream
+    captured = {}
+
+    async def admit(event, provenance, *, attachment=None):
+        captured["event"] = event
+        captured["provenance"] = provenance
+        captured["attachment"] = attachment
+        return AdmissionResult(event.event_id, True, provenance, "pending")
+
+    adapter = TelegramAdapter(
+        TelegramConfig("telegram_bridge", (ADDRESS,), "example-secret")
+    )
+    await adapter.start(context(admit_inbound=admit, attachments=attachment_seam_sdk()))
+    updates = [
+        media_update(83, topic=TOPIC, document=DOCUMENT_WIRE, caption="take this")
+    ]
+    batched = asyncio.Event()
+
+    async def poll(*, timeout, **_):
+        if batched.is_set():
+            await asyncio.Event().wait()
+        batched.set()
+        return updates
+
+    bot.get_updates.side_effect = poll
+    try:
+        await asyncio.wait_for(batched.wait(), 4)
+        await asyncio.sleep(0.2)
+    finally:
+        await adapter.stop()
+    event = captured["event"]
+    assert event.event_kind == EventKind.MESSAGE_FILE
+    assert event.payload["text"] == "take this"
+    assert event.payload["attachment"]["size_bytes"] == 5
+    attachment = captured["attachment"]
+    assert isinstance(attachment, InboundAttachmentContent)
+    assert attachment.data == b"hello"
+    assert attachment.declared_size == 5
+    assert event.metadata.native.data["telegram"]["sha256"] == (
+        sha256_hex(b"hello").hexdigest()
+    )
+    assert streams == ["https://file.example/documents/file_1.txt"]
+    bot.get_file.assert_awaited_with("doc-file-id", request_timeout=5)
+
+
+async def test_fetch_attachment_streams_the_bounded_file(bot):
+    from medre.adapters.telegram.session import DOWNLOAD_CHUNK_BYTES
+
+    session = make_session(bot)
+    bot.get_file.return_value = telegram_file()
+    calls = []
+
+    async def stream(url=None, timeout=30, chunk_size=65536, raise_for_status=True):
+        calls.append({"url": url, "chunk_size": chunk_size})
+        yield b"hello"
+        yield b"world"
+
+    bot.session.stream_content = stream
+    data = await session.fetch_attachment(
+        "doc-file-id", max_bytes=32, timeout_seconds=5.0
+    )
+    assert data == b"helloworld"
+    assert calls == [
+        {
+            "url": "https://file.example/documents/file_1.txt",
+            "chunk_size": DOWNLOAD_CHUNK_BYTES,
+        }
+    ]
+
+
+async def test_fetch_attachment_refuses_past_the_byte_cap(bot):
+    session = make_session(bot)
+    bot.get_file.return_value = telegram_file()
+    consumed = []
+
+    async def stream(url=None, timeout=30, chunk_size=65536, raise_for_status=True):
+        for piece in (b"12345", b"67890"):
+            consumed.append(piece)
+            yield piece
+
+    bot.session.stream_content = stream
+    from medre.adapters.telegram.adapter import AttachmentFetchRefused
+
+    with pytest.raises(AttachmentFetchRefused) as refused:
+        await session.fetch_attachment("doc-file-id", max_bytes=5, timeout_seconds=5.0)
+    assert refused.value.reason == "oversized"
+    assert consumed == [b"12345", b"67890"]
+
+
+async def test_fetch_maps_the_api_ceiling_and_missing_sources(bot):
+    from aiogram.exceptions import TelegramBadRequest
+
+    from medre.adapters.telegram.adapter import AttachmentFetchRefused
+
+    session = make_session(bot)
+    bot.get_file.side_effect = TelegramBadRequest(
+        method=None, message="Bad Request: file is too big"
+    )
+    with pytest.raises(AttachmentFetchRefused) as ceiling:
+        await session.fetch_attachment("doc-file-id", max_bytes=10, timeout_seconds=5.0)
+    assert ceiling.value.reason == "oversized"
+
+    bot.get_file.side_effect = TelegramBadRequest(
+        method=None, message="Bad Request: wrong file id"
+    )
+    with pytest.raises(AttachmentFetchRefused) as missing:
+        await session.fetch_attachment("doc-file-id", max_bytes=10, timeout_seconds=5.0)
+    assert missing.value.reason == "content_missing"
+
+    bot.get_file.side_effect = None
+    bot.get_file.return_value = telegram_file(path=None)
+    with pytest.raises(AttachmentFetchRefused) as malformed:
+        await session.fetch_attachment("doc-file-id", max_bytes=10, timeout_seconds=5.0)
+    assert malformed.value.reason == "malformed_source"
+
+
+def sent_document_message(message_id=99):
+    from aiogram.types import Message
+
+    return Message.model_validate(
+        {
+            "message_id": message_id,
+            "chat": {"id": CHAT, "type": "supergroup"},
+            "date": int(datetime.now(UTC).timestamp()),
+            "document": DOCUMENT_WIRE,
+            "is_topic_message": True,
+            "message_thread_id": TOPIC,
+        }
+    )
+
+
+async def test_send_attachment_documents_non_image_media(bot):
+    from aiogram.types import BufferedInputFile
+    from medre.core.events.attachments import AttachmentDescriptor
+
+    session = make_session(bot)
+    bot.send_document.return_value = sent_document_message()
+    descriptor = AttachmentDescriptor(
+        kind="file",
+        filename="notes.txt",
+        mime_type="text/plain",
+        size_bytes=11,
+        content_ref="sha256:" + "b" * 64,
+    )
+    outcome = await session.send_attachment(
+        CHAT,
+        TOPIC,
+        descriptor,
+        b"hello bytes",
+        "the caption",
+        timeout_seconds=60.0,
+    )
+    assert outcome.reply_degraded is False
+    call = bot.send_document.await_args
+    assert call.args[0] == CHAT
+    upload = call.args[1]
+    assert isinstance(upload, BufferedInputFile)
+    assert upload.data == b"hello bytes"
+    assert upload.filename == "notes.txt"
+    assert call.kwargs["caption"] == "the caption"
+    assert call.kwargs["message_thread_id"] == TOPIC
+    assert call.kwargs["parse_mode"] is None
+    assert call.kwargs["reply_parameters"] is None
+    assert call.kwargs["request_timeout"] == 60
+
+
+async def test_send_attachment_routes_images_to_the_photo_method(bot):
+    from aiogram.types import BufferedInputFile
+    from medre.core.events.attachments import AttachmentDescriptor
+
+    session = make_session(bot)
+    bot.send_photo.return_value = sent_document_message()
+    descriptor = AttachmentDescriptor(
+        kind="image",
+        mime_type="image/png",
+        size_bytes=11,
+        content_ref="sha256:" + "c" * 64,
+    )
+    outcome = await session.send_attachment(
+        CHAT, TOPIC, descriptor, b"png", "", timeout_seconds=60.0
+    )
+    call = bot.send_photo.await_args
+    upload = call.args[1]
+    assert isinstance(upload, BufferedInputFile)
+    assert upload.filename == "image.jpg"
+    assert call.kwargs["caption"] is None
+    assert outcome.reply_degraded is False
+    bot.send_document.assert_not_awaited()
+
+
+async def test_send_attachment_degrades_a_missing_reply_target(bot):
+    from aiogram.exceptions import TelegramBadRequest
+    from medre.core.events.attachments import AttachmentDescriptor
+
+    session = make_session(bot)
+    bot.send_document.side_effect = [
+        TelegramBadRequest(
+            method=None, message="Bad Request: message to be replied not found"
+        ),
+        sent_document_message(),
+    ]
+    descriptor = AttachmentDescriptor(
+        kind="file",
+        filename="notes.txt",
+        mime_type="text/plain",
+        size_bytes=11,
+        content_ref="sha256:" + "b" * 64,
+    )
+    outcome = await session.send_attachment(
+        CHAT,
+        TOPIC,
+        descriptor,
+        b"bytes",
+        "the caption",
+        reply_message_id=555,
+        timeout_seconds=60.0,
+    )
+    assert outcome.reply_degraded is True
+    first, second = bot.send_document.await_args_list
+    assert first.kwargs["reply_parameters"].message_id == 555
+    assert second.kwargs["reply_parameters"] is None
+    assert second.kwargs["caption"] == "the caption"
+
+
+async def test_send_attachment_refusals_stay_terminal(bot):
+    from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+    from medre.core.contracts import AdapterPermanentError, AdapterSendError
+    from medre.core.events.attachments import AttachmentDescriptor
+
+    session = make_session(bot)
+    descriptor = AttachmentDescriptor(
+        kind="file", filename="n.txt", size_bytes=1, content_ref="sha256:" + "d" * 64
+    )
+    bot.send_document.side_effect = TelegramRetryAfter(
+        method=None, message="Too Many Requests: retry after 7", retry_after=7
+    )
+    with pytest.raises(AdapterSendError) as retry:
+        await session.send_attachment(
+            CHAT, TOPIC, descriptor, b"x", "", timeout_seconds=60.0
+        )
+    assert retry.value.retry_after_seconds == 7
+
+    bot.send_document.side_effect = TelegramBadRequest(
+        method=None, message="Bad Request: caption is too long"
+    )
+    with pytest.raises(AdapterPermanentError):
+        await session.send_attachment(
+            CHAT, TOPIC, descriptor, b"x", "", timeout_seconds=60.0
+        )

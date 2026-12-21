@@ -25,10 +25,15 @@ from medre.core.events.attachments import (
     AttachmentDescriptorError,
 )
 from medre.core.events.canonical import NativeRef
+from medre.core.ingress.content import (
+    AttachmentContentUnavailableError,
+    AttachmentTransferPermitTimeoutError,
+)
 from medre.core.ingress.types import InboundAttachmentContent
 from msgspec.structs import replace as replace_event
 
 from .config import (
+    CAPTION_CHARS_LIMIT,
     REPLY_FALLBACK_TEMPLATE,
     TelegramConfig,
     parse_address,
@@ -243,16 +248,11 @@ def native_reaction(payload: Mapping[str, object]) -> tuple[int, str] | None:
     return reaction_message_id, emoji
 
 
-def native_reply_id(payload: Mapping[str, object]) -> int | None:
-    """Read the native reply target from a rendered payload, fail closed.
-
-    The real adapter and the fake share this gate: only the exact rendered
-    payload keys are accepted, the reply pair (``reply_native_ref`` plus
-    ``reply_fallback_text``) is all-or-nothing, and the native reference must
-    be a canonical positive decimal Telegram message ID. Any foreign key or
-    malformed pair is a permanent payload error, never a silent degradation.
-    """
-    foreign = payload.keys() - _REPLY_PAYLOAD_KEYS
+def _reply_pair(
+    payload: Mapping[str, object], allowed_keys: frozenset[str]
+) -> int | None:
+    """Read the all-or-nothing native reply pair from a payload, fail closed."""
+    foreign = payload.keys() - allowed_keys
     if foreign:
         raise AdapterPermanentError(
             f"Telegram payload carries unexpected keys: {', '.join(sorted(foreign))}"
@@ -272,6 +272,56 @@ def native_reply_id(payload: Mapping[str, object]) -> int | None:
         raise AdapterPermanentError(
             "Telegram reply_native_ref must be a positive decimal Telegram message ID"
         ) from None
+
+
+def native_reply_id(payload: Mapping[str, object]) -> int | None:
+    """Read the native reply target from a rendered payload, fail closed.
+
+    The real adapter and the fake share this gate: only the exact rendered
+    payload keys are accepted, the reply pair (``reply_native_ref`` plus
+    ``reply_fallback_text``) is all-or-nothing, and the native reference must
+    be a canonical positive decimal Telegram message ID. Any foreign key or
+    malformed pair is a permanent payload error, never a silent degradation.
+    """
+    return _reply_pair(payload, _REPLY_PAYLOAD_KEYS)
+
+
+def delivery_attachment(
+    result: RenderingResult,
+) -> tuple[AttachmentDescriptor, str, int | None, str | None]:
+    """Read the retained attachment one wire call would carry, fail closed.
+
+    The real adapter and the fake share this gate: the payload is exactly
+    the caption, the retained attachment descriptor, and the optional
+    reply pair; the descriptor must be strictly valid and reference
+    retained content, and the caption fits the Bot API's 1024-character
+    caption bound. Anything else is a permanent payload error, never a
+    silent degradation.
+    """
+    payload = result.payload
+    raw = payload.get("attachment")
+    if raw is None:
+        raise AdapterPermanentError(
+            "Telegram attachment payload requires the attachment descriptor"
+        )
+    try:
+        descriptor = AttachmentDescriptor.from_payload(raw)
+    except AttachmentDescriptorError as exc:
+        raise AdapterPermanentError(
+            f"Telegram attachment payload carries an invalid descriptor: {exc}"
+        ) from None
+    if not descriptor.retained:
+        raise AdapterPermanentError(
+            "Telegram attachment delivery requires retained content"
+        )
+    caption = payload.get("text")
+    if not isinstance(caption, str) or len(caption) > CAPTION_CHARS_LIMIT:
+        raise AdapterPermanentError(
+            f"Telegram caption must be a string of at most {CAPTION_CHARS_LIMIT} characters"
+        )
+    reply_message_id = _reply_pair(payload, _ATTACHMENT_PAYLOAD_KEYS)
+    fallback_text = payload.get("reply_fallback_text")
+    return descriptor, caption, reply_message_id, fallback_text
 
 
 def delivery_destination(
@@ -666,6 +716,105 @@ class TelegramAdapter(AdapterContract):
         except DuplicateEventError:
             pass
 
+    async def _deliver_attachment(
+        self,
+        result: RenderingResult,
+        chat: int,
+        topic: int | None,
+    ) -> AdapterHandoffResult:
+        """Deliver one retained attachment through the runtime seam.
+
+        The bytes load from storage under one transfer permit and one
+        policy deadline that also covers the wire call, so a slow upload
+        counts against the same budget as its fetch. Images travel as
+        photos and everything else as documents; content that fails to
+        load is a permanent refusal — storage re-verifies the association
+        and integrity on every load, and the refusal path never
+        substitutes bytes.
+        """
+        from .session import topic_id
+
+        descriptor, caption, reply_message_id, _reply_fallback_text = (
+            delivery_attachment(result)
+        )
+        if self._session is None or not self._accepting:
+            raise AdapterSendError("Telegram session is unavailable")
+        ctx = self.ctx
+        seam = ctx.attachments if ctx is not None else None
+        if seam is None:
+            raise AdapterPermanentError(
+                "Telegram attachment delivery requires the runtime attachment policy"
+            )
+        provenance = result.attempt_provenance
+        sink = ctx.report_delivery_feedback if ctx is not None else None
+        try:
+            async with seam.permits.acquire():
+                async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
+                    stored = await seam.content.load_for_event(
+                        result.event_id, descriptor.content_ref
+                    )
+                    sent = await self._session.send_attachment(
+                        chat,
+                        topic,
+                        descriptor,
+                        stored.data,
+                        caption,
+                        reply_message_id,
+                    )
+        except AttachmentContentUnavailableError as exc:
+            raise AdapterPermanentError(
+                f"Telegram attachment content is unavailable ({exc.reason})"
+            ) from None
+        except AttachmentTransferPermitTimeoutError as exc:
+            raise AdapterSendError(
+                "Telegram attachment transfer permit was unavailable"
+            ) from exc
+        except asyncio.CancelledError:
+            # The wire call may have accepted the request before
+            # cancellation; core accepts exact-attempt terminal feedback
+            # while in_progress.
+            if provenance is not None and sink is not None:
+                try:
+                    async with asyncio.timeout(1.0):
+                        acknowledged = await sink(
+                            DeferredHandoffFailed(
+                                attempt_provenance=provenance,
+                                outcome="permanent_failed",
+                                error="Telegram attachment acceptance is unknown after cancellation; inspect before replay",
+                            )
+                        )
+                    if acknowledged != "committed" and ctx is not None:
+                        ctx.logger.warning(
+                            "Telegram cancelled-attachment checkpoint was not confirmed"
+                        )
+                except Exception:
+                    if ctx is not None:
+                        ctx.logger.warning(
+                            "Telegram cancelled-attachment checkpoint failed"
+                        )
+            raise
+        except TimeoutError:
+            raise AdapterSendError(
+                "Telegram attachment transfer exceeded its deadline"
+            ) from None
+        if (
+            sent.message.chat.id != chat
+            or topic_id(sent.message) != topic
+            or sent.message.message_id <= 0
+        ):
+            raise AdapterPermanentError(
+                "Telegram response did not confirm the requested chat or topic; inspect the chat before replay"
+            )
+        return AdapterHandoffResult(
+            native_message_id=str(sent.message.message_id),
+            native_channel_id=str(chat),
+            native_thread_id=str(topic) if topic is not None else None,
+            confirmation_level="remote_service",
+            metadata=(
+                {"telegram": {"reply_degraded": True}} if sent.reply_degraded else {}
+            ),
+        )
+
     async def send_typing(self, update: TypingUpdate) -> None:
         """Port the aggregated relay typing state to one native chat action.
 
@@ -736,6 +885,8 @@ class TelegramAdapter(AdapterContract):
         from .session import topic_id
 
         chat, topic = delivery_destination(result, self._config.chat_allowlist)
+        if "attachment" in result.payload:
+            return await self._deliver_attachment(result, chat, topic)
         reaction = native_reaction(result.payload)
         reply_fallback_text = None
         text = None

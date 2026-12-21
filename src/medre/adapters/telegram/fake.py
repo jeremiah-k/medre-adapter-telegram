@@ -17,10 +17,12 @@ from medre.core.contracts import (
 from medre.core.contracts.typing import TypingUpdate
 from medre.core.events.canonical import CanonicalEvent, NativeRef
 from medre.core.events.kinds import EventKind
+from medre.core.ingress.content import AttachmentContentUnavailableError
 from medre.core.rendering.renderer import RenderingResult
 
 from .adapter import (
     TYPING_ACTION_SECONDS,
+    delivery_attachment,
     delivery_destination,
     delivery_reply_fallback,
     delivery_text,
@@ -28,7 +30,7 @@ from .adapter import (
     native_reply_id,
 )
 from .config import SAMPLE_CHANNEL, parse_address
-from .events import edit_event, fake_event, reaction_event
+from .events import edit_event, fake_event, file_event, reaction_event
 from .profile import CAPABILITIES, VERSION
 
 # One allocator per adapter ID, held at module level so a new fake
@@ -64,6 +66,10 @@ class FakeTelegramAdapter(AdapterContract):
         # One entry per delivered reaction, exactly the set_reaction wire
         # arguments: (chat, message id, emoji).
         self.sent_reactions: list[tuple[int, int, str]] = []
+        # One entry per delivered attachment: (chat, topic or None, kind,
+        # filename, byte length) — the same budget gates as the real
+        # adapter, without the wire upload.
+        self.sent_attachments: list[tuple[int, int | None, str, str, int]] = []
 
     async def send_typing(self, update: TypingUpdate) -> None:
         """Record the native chat action the real adapter would send."""
@@ -128,6 +134,50 @@ class FakeTelegramAdapter(AdapterContract):
             message_id=_next_native_id(self.adapter_id),
         )
 
+    def make_file_event(
+        self,
+        *,
+        filename: str | None = None,
+        kind: str = "file",
+        mime_type: str | None = None,
+        size_bytes: int | None = None,
+        caption: str = "",
+        unavailable_reason: str | None = None,
+    ) -> CanonicalEvent:
+        """Build one attachment event consistent with the shared declaration.
+
+        Without *unavailable_reason* the descriptor is the wire-declared
+        (retention-pending) form an admitting decode supplies; with one it
+        is the honest unavailable form a descriptor-only write requires.
+        """
+        from medre.core.events.attachments import AttachmentDescriptor
+
+        descriptor = AttachmentDescriptor(
+            kind=kind,
+            filename=filename,
+            mime_type=mime_type,
+            size_bytes=size_bytes,
+        )
+        descriptor_payload = (
+            descriptor.with_unavailable(unavailable_reason).to_payload()
+            if unavailable_reason is not None
+            else descriptor.to_declared_payload()
+        )
+        timestamp = self.ctx.clock() if self.ctx else datetime.now(UTC)
+        return file_event(
+            self.adapter_id,
+            chat_id=SAMPLE_CHANNEL,
+            thread_id=None,
+            message_id=_next_native_id(self.adapter_id),
+            caption=caption,
+            timestamp=timestamp,
+            author_id="2",
+            author_name="Example sender",
+            descriptor_payload=descriptor_payload,
+            media_type=kind,
+            file_unique_id=f"fake-{descriptor_payload['kind']}",
+        )
+
     def make_edit_event(self, *, target_native_id: str, text: str) -> CanonicalEvent:
         """Build one edit event consistent with the shared declaration."""
         timestamp = self.ctx.clock() if self.ctx else datetime.now(UTC)
@@ -164,6 +214,34 @@ class FakeTelegramAdapter(AdapterContract):
         # budget gates so the offline lane refuses the same misrouted or
         # malformed sends.
         chat, topic = delivery_destination(result, self.chat_allowlist)
+        if "attachment" in result.payload:
+            descriptor, _caption, _reply_id, _fallback = delivery_attachment(result)
+            seam = self.ctx.attachments
+            if seam is None:
+                raise AdapterPermanentError(
+                    "Telegram attachment delivery requires the runtime attachment policy"
+                )
+            try:
+                async with seam.permits.acquire():
+                    stored = await seam.content.load_for_event(
+                        result.event_id, descriptor.content_ref
+                    )
+            except AttachmentContentUnavailableError as exc:
+                raise AdapterPermanentError(
+                    f"Telegram attachment content is unavailable ({exc.reason})"
+                ) from None
+            filename = descriptor.filename or (
+                "image.jpg" if descriptor.kind == "image" else "attachment"
+            )
+            self.sent_attachments.append(
+                (chat, topic, descriptor.kind, filename, len(stored.data))
+            )
+            return AdapterHandoffResult(
+                native_message_id=_next_native_id(self.adapter_id),
+                native_channel_id=str(chat),
+                native_thread_id=str(topic) if topic is not None else None,
+                confirmation_level="remote_service",
+            )
         reaction = native_reaction(result.payload)
         if reaction is None:
             delivery_reply_fallback(

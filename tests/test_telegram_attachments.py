@@ -15,21 +15,38 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from medre.core.contracts import AdapterContext, DuplicateEventError
+from medre.core.contracts import (
+    AdapterContext,
+    AdapterPermanentError,
+    AdapterSendError,
+    DuplicateEventError,
+)
 from medre.core.events import EventKind
+from medre.core.events.attachments import AttachmentDescriptor
 from medre.core.ingress import (
     AttachmentPolicyState,
     AttachmentRuntimeSeam,
     AttachmentTransferPermits,
     InboundAttachmentContent,
 )
+from medre.core.ingress.content import (
+    AttachmentContentUnavailableError,
+    StoredAttachmentContent,
+)
+from medre.core.rendering.renderer import RenderingResult
 
 from medre.adapters.telegram.adapter import (
     AttachmentFetchRefused,
     TelegramAdapter,
+    delivery_attachment,
     native_attachment,
 )
-from medre.adapters.telegram.config import SAMPLE_CHANNEL, TelegramConfig
+from medre.adapters.telegram.config import (
+    CAPTION_CHARS_LIMIT,
+    SAMPLE_CHANNEL,
+    TelegramConfig,
+)
+from medre.adapters.telegram.fake import FakeTelegramAdapter
 from medre.adapters.telegram.profile import CAPABILITIES
 
 PLAIN = SAMPLE_CHANNEL
@@ -453,3 +470,275 @@ async def test_album_members_admit_one_event_each():
     assert second_event.event_id == f"telegram:tg:{PLAIN}:64"
     assert first_kwargs["attachment"].data == b"one"
     assert second_kwargs["attachment"].data == b"two"
+
+
+# ---------------------------------------------------------------------------
+# Outbound delivery through the seam
+# ---------------------------------------------------------------------------
+
+
+def retained_descriptor(size=5, filename="notes.txt", kind="file"):
+    return AttachmentDescriptor(
+        kind=kind,
+        filename=filename,
+        mime_type="text/plain" if kind == "file" else "image/jpeg",
+        size_bytes=size,
+        content_ref="sha256:" + "a" * 64,
+    )
+
+
+def attachment_payload(descriptor, *, caption="", **extra):
+    payload = {"text": caption, "attachment": descriptor.to_payload()}
+    payload.update(extra)
+    return payload
+
+
+def render_result(event_id="evt-1", payload=None, *, channel=PLAIN):
+    return RenderingResult(
+        event_id=event_id,
+        target_adapter="tg",
+        target_channel=channel,
+        payload=(
+            attachment_payload(retained_descriptor()) if payload is None else payload
+        ),
+        metadata={},
+    )
+
+
+def sent_message(message_id=77, chat_id=None):
+    chat = PLAIN if chat_id is None else chat_id
+    return SimpleNamespace(
+        message=SimpleNamespace(
+            chat=SimpleNamespace(id=int(chat)),
+            is_topic_message=False,
+            message_thread_id=None,
+            message_id=message_id,
+        ),
+        reply_degraded=False,
+    )
+
+
+def content_seam(size=5):
+    async def load_for_event(event_id, content_ref):
+        return StoredAttachmentContent(
+            content_ref=content_ref, size_bytes=size, data=b"bytes"
+        )
+
+    return attachment_seam(content=SimpleNamespace(load_for_event=load_for_event))
+
+
+def build_fake(*, attachments=None):
+    fake = FakeTelegramAdapter("tg", (PLAIN,))
+    fake.ctx = AdapterContext(
+        adapter_id="tg",
+        publish_inbound=AsyncMock(),
+        logger=logging.getLogger(__name__),
+        clock=lambda: START,
+        shutdown_event=asyncio.Event(),
+        attachments=attachments,
+    )
+    fake._mark_started(fake.ctx)
+    return fake
+
+
+def test_delivery_gate_requires_a_retained_descriptor():
+    unavailable = AttachmentDescriptor(
+        kind="file", filename="notes.txt", unavailable_reason="oversized"
+    )
+    with pytest.raises(AdapterPermanentError):
+        delivery_attachment(render_result(payload=attachment_payload(unavailable)))
+    with pytest.raises(AdapterPermanentError):
+        delivery_attachment(
+            render_result(
+                payload={
+                    "text": "",
+                    "attachment": retained_descriptor().to_payload(),
+                    "surprise": True,
+                }
+            )
+        )
+
+
+def test_delivery_gate_bounds_the_caption():
+    with pytest.raises(AdapterPermanentError):
+        delivery_attachment(
+            render_result(
+                payload=attachment_payload(
+                    retained_descriptor(), caption="x" * (CAPTION_CHARS_LIMIT + 1)
+                )
+            )
+        )
+    descriptor, caption, reply, fallback = delivery_attachment(
+        render_result(
+            payload=attachment_payload(
+                retained_descriptor(),
+                caption="x" * CAPTION_CHARS_LIMIT,
+                reply_native_ref="12",
+                reply_fallback_text="quote",
+            )
+        )
+    )
+    assert descriptor.retained
+    assert caption == "x" * CAPTION_CHARS_LIMIT
+    assert reply == 12
+    assert fallback == "quote"
+
+
+async def test_deliver_sends_retained_bytes_through_the_seam():
+    content = SimpleNamespace(
+        load_for_event=AsyncMock(
+            side_effect=lambda event_id, ref: StoredAttachmentContent(
+                content_ref=ref, size_bytes=5, data=b"bytes"
+            )
+        )
+    )
+    seam = attachment_seam(content=content)
+    session = SimpleNamespace(send_attachment=AsyncMock(return_value=sent_message()))
+    adapter, _ = build_adapter(attachments=seam, session=session)
+    result = await adapter.deliver(render_result())
+    content.load_for_event.assert_awaited_once_with("evt-1", "sha256:" + "a" * 64)
+    session.send_attachment.assert_awaited_once()
+    assert session.send_attachment.await_args.args[:2] == (int(PLAIN), None)
+    descriptor_arg = session.send_attachment.await_args.args[2]
+    assert descriptor_arg.content_ref == "sha256:" + "a" * 64
+    assert session.send_attachment.await_args.args[3] == b"bytes"
+    assert session.send_attachment.await_args.args[4] == ""
+    assert result.native_message_id == "77"
+    assert result.confirmation_level == "remote_service"
+
+
+async def test_deliver_holds_one_transfer_permit_across_load_and_send():
+    held = {}
+
+    async def load_for_event(event_id, content_ref):
+        held["permits_free"] = seam.permits._semaphore._value
+        return StoredAttachmentContent(
+            content_ref=content_ref, size_bytes=5, data=b"bytes"
+        )
+
+    seam = attachment_seam(content=SimpleNamespace(load_for_event=load_for_event))
+    session = SimpleNamespace(send_attachment=AsyncMock(return_value=sent_message()))
+    adapter, _ = build_adapter(attachments=seam, session=session)
+    await adapter.deliver(render_result())
+    assert held["permits_free"] == 0
+    assert seam.permits._semaphore._value == 1
+
+
+async def test_deliver_transfer_deadline_is_transient():
+    async def slow_load(event_id, content_ref):
+        await asyncio.sleep(0.2)
+        raise AssertionError("the deadline must cancel the load")
+
+    policy = AttachmentPolicyState(
+        enabled=True, max_attachment_bytes=TEN_MIB, transfer_timeout_seconds=0.05
+    )
+    seam = AttachmentRuntimeSeam(
+        policy=policy,
+        permits=AttachmentTransferPermits(
+            max_concurrent=1, acquire_timeout_seconds=1.0
+        ),
+        content=SimpleNamespace(load_for_event=slow_load),
+    )
+    session = SimpleNamespace(send_attachment=AsyncMock())
+    adapter, _ = build_adapter(attachments=seam, session=session)
+    with pytest.raises(AdapterSendError):
+        await adapter.deliver(render_result())
+    session.send_attachment.assert_not_awaited()
+
+
+async def test_unavailable_content_refuses_delivery_permanently():
+    def make_content(reason):
+        return SimpleNamespace(
+            load_for_event=AsyncMock(
+                side_effect=AttachmentContentUnavailableError("nope", reason=reason)
+            )
+        )
+
+    for reason in ("policy_disabled", "content_missing", "integrity_failed"):
+        seam = attachment_seam(content=make_content(reason))
+        session = SimpleNamespace(send_attachment=AsyncMock())
+        adapter, _ = build_adapter(attachments=seam, session=session)
+        with pytest.raises(AdapterPermanentError):
+            await adapter.deliver(render_result())
+        session.send_attachment.assert_not_awaited()
+
+
+async def test_delivery_without_the_runtime_seam_refuses_permanently():
+    session = SimpleNamespace(send_attachment=AsyncMock())
+    adapter, _ = build_adapter(attachments=None, session=session)
+    with pytest.raises(AdapterPermanentError):
+        await adapter.deliver(render_result())
+    session.send_attachment.assert_not_awaited()
+
+
+async def test_delivery_scope_mismatch_refuses_permanently():
+    seam = content_seam()
+    session = SimpleNamespace(
+        send_attachment=AsyncMock(
+            return_value=sent_message(message_id=77, chat_id=-999)
+        )
+    )
+    adapter, _ = build_adapter(attachments=seam, session=session)
+    with pytest.raises(AdapterPermanentError):
+        await adapter.deliver(render_result())
+
+
+# ---------------------------------------------------------------------------
+# Fake parity
+# ---------------------------------------------------------------------------
+
+
+async def test_fake_delivers_retained_attachments_through_the_seam():
+    content = SimpleNamespace(
+        load_for_event=AsyncMock(
+            side_effect=lambda event_id, ref: StoredAttachmentContent(
+                content_ref=ref, size_bytes=5, data=b"bytes"
+            )
+        )
+    )
+    fake = build_fake(attachments=attachment_seam(content=content))
+    result = await fake.deliver(
+        render_result(payload=attachment_payload(retained_descriptor(), caption="doc"))
+    )
+    content.load_for_event.assert_awaited_once()
+    assert fake.sent_attachments == [(int(PLAIN), None, "file", "notes.txt", 5)]
+    assert result.native_message_id == "1"
+    assert result.native_channel_id == PLAIN
+
+
+async def test_fake_refuses_unavailable_descriptors_and_foreign_payloads():
+    unavailable = AttachmentDescriptor(
+        kind="file", filename="notes.txt", unavailable_reason="oversized"
+    )
+    fake = build_fake(attachments=content_seam())
+    with pytest.raises(AdapterPermanentError):
+        await fake.deliver(render_result(payload=attachment_payload(unavailable)))
+    with pytest.raises(AdapterPermanentError):
+        await fake.deliver(
+            render_result(payload={"text": "", "attachment": {}, "x": 1})
+        )
+
+
+async def test_fake_delivery_requires_the_runtime_seam():
+    fake = build_fake(attachments=None)
+    with pytest.raises(AdapterPermanentError):
+        await fake.deliver(render_result())
+
+
+def test_fake_makes_declared_and_unavailable_file_events():
+    fake = build_fake()
+    declared = fake.make_file_event(
+        filename="notes.txt", size_bytes=320, caption="here"
+    )
+    assert declared.event_kind == EventKind.MESSAGE_FILE
+    assert declared.payload["attachment"] == {
+        "kind": "file",
+        "filename": "notes.txt",
+        "size_bytes": 320,
+    }
+    assert declared.payload["text"] == "here"
+    unavailable = fake.make_file_event(
+        filename="notes.txt", size_bytes=320, unavailable_reason="policy_disabled"
+    )
+    assert unavailable.payload["attachment"]["unavailable_reason"] == "policy_disabled"
+    assert "content_ref" not in unavailable.payload["attachment"]

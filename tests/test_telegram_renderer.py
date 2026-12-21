@@ -146,9 +146,8 @@ async def render(renderer, event=None, **ctx_overrides):
     )
 
 
-@pytest.mark.parametrize("kind", [EventKind.SYSTEM_AUDIT, EventKind.MESSAGE_FILE])
-def test_non_text_event_does_not_select_renderer(renderer, kind):
-    event = replace_event(message(), event_kind=kind)
+def test_non_chat_message_kinds_stay_unrendered_for_text_gates(renderer):
+    event = replace_event(message(), event_kind=EventKind.SYSTEM_AUDIT)
     ctx = RenderingContext(
         target_adapter=TARGET,
         target_platform="telegram",
@@ -156,6 +155,16 @@ def test_non_text_event_does_not_select_renderer(renderer, kind):
     )
     assert not renderer.can_render(event, ctx)
     assert renderer.can_render(message(), ctx)
+
+
+def test_file_events_select_the_renderer(renderer):
+    event = file_event({"text": "the doc", "attachment": retained_descriptor_payload()})
+    ctx = RenderingContext(
+        target_adapter=TARGET,
+        target_platform="telegram",
+        delivery_strategy="direct",
+    )
+    assert renderer.can_render(event, ctx)
 
 
 async def test_matrix_source_renders_origin_code_with_label(renderer):
@@ -1277,3 +1286,105 @@ async def test_fake_produced_ids_round_trip_as_native_reply_targets(renderer):
         assert replayed.native_message_id.isdigit()
     finally:
         await fake.stop()
+
+
+# ---------------------------------------------------------------------------
+# Attachment payloads
+# ---------------------------------------------------------------------------
+
+
+def file_event(payload, *, relations=()):
+    return CanonicalEvent(
+        event_id="file-evt",
+        event_kind=EventKind.MESSAGE_FILE,
+        schema_version=1,
+        timestamp=datetime.now(timezone.utc),
+        source_adapter="source",
+        source_transport_id="matrix",
+        source_channel_id="!room:example.org",
+        parent_event_id=None,
+        lineage=(),
+        relations=relations,
+        payload=payload,
+        metadata=EventMetadata(
+            native=NativeMetadata(data={"matrix": {"sender": "@sam:example.org"}})
+        ),
+    )
+
+
+def retained_descriptor_payload(**overrides):
+    descriptor = {
+        "kind": "file",
+        "filename": "notes.txt",
+        "mime_type": "text/plain",
+        "size_bytes": 12345,
+        "content_ref": "sha256:" + "a" * 64,
+    }
+    descriptor.update(overrides)
+    return descriptor
+
+
+async def test_retained_file_renders_the_attachment_payload(renderer):
+    event = file_event({"text": "the doc", "attachment": retained_descriptor_payload()})
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    assert result.payload["attachment"] == retained_descriptor_payload()
+    assert result.payload["text"] == "[MA] River: the doc"
+    assert result.metadata["attachment_state"] == "retained"
+
+
+async def test_unavailable_file_renders_the_readable_description(renderer):
+    event = file_event(
+        {
+            "text": "look",
+            "attachment": {
+                "kind": "file",
+                "filename": "notes.txt",
+                "size_bytes": 12345,
+                "unavailable_reason": "oversized",
+            },
+        }
+    )
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    assert "attachment" not in result.payload
+    assert result.payload["text"] == (
+        "[MA] River: [file: notes.txt, 12345 bytes; unavailable]\nlook"
+    )
+    assert result.metadata["attachment_state"] == "unavailable"
+
+
+async def test_caption_budget_is_the_telegram_caption_limit(renderer):
+    event = file_event(
+        {"text": "x" * 2_000, "attachment": retained_descriptor_payload()}
+    )
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    assert len(result.payload["text"]) == 1_024
+    assert result.truncated is True
+
+
+async def test_file_reply_renders_the_native_reply_pair(renderer):
+    relation = reply_relation(replace_event(BOUND_FACT, native_thread_id=None))
+    event = file_event(
+        {"text": "the doc", "attachment": retained_descriptor_payload()},
+        relations=(relation,),
+    )
+    ctx = {"delivery_strategy": "direct", "target_channel": CHANNEL}
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+        **ctx,
+    )
+    assert result.payload["reply_native_ref"] == REPLY_ID
+    assert result.payload["attachment"] == retained_descriptor_payload()
