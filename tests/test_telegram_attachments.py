@@ -222,6 +222,7 @@ def test_native_attachment_maps_voice_and_video_note_media():
     voice = SimpleNamespace(
         file_id="voice-file-id",
         file_unique_id="unique-voice",
+        mime_type="audio/ogg",
         file_size=7000,
         duration=2,
     )
@@ -231,6 +232,19 @@ def test_native_attachment_maps_voice_and_video_note_media():
     assert decoded.mime_type == "audio/ogg"
     assert decoded.filename is None
     assert decoded.duration_ms == 2000
+
+    # The voice default only applies when the sending client declared no
+    # mime type: a declared label passes through untouched.
+    mpeg = SimpleNamespace(
+        file_id="mpeg-voice-file-id",
+        file_unique_id="unique-mpeg-voice",
+        mime_type="audio/mpeg",
+        file_size=8000,
+        duration=3,
+    )
+    decoded = native_attachment(media_message(voice=mpeg))
+    assert decoded.media_type == "voice"
+    assert decoded.mime_type == "audio/mpeg"
 
     note = video_note()
     decoded = native_attachment(media_message(video_note=note))

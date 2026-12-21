@@ -210,7 +210,7 @@ def native_attachment(message) -> NativeAttachment | None:
             "voice",
             "audio",
             None,
-            "audio/ogg",
+            _declared_label(voice.mime_type),
             _declared_measure(voice.file_size),
             None,
             None,
