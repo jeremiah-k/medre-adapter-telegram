@@ -432,6 +432,47 @@ def delivery_reply_fallback(
     return fallback
 
 
+# Telegram's sendPhoto accepts at most 10 MB photos whose width and
+# height sum to at most 10000 pixels at a width/height ratio between
+# 1/20 and 20; sendDocument accepts 50 MB and preserves the bytes
+# exactly, so retained images outside the photo limits travel as
+# documents — as do images whose dimensions the source never declared.
+PHOTO_MAX_BYTES = 10 * 1024 * 1024
+PHOTO_MAX_DIMENSION_SUM = 10_000
+PHOTO_MAX_RATIO = 20
+
+
+def photo_eligible(descriptor, data: bytes) -> bool:
+    """Whether an image fits Telegram's sendPhoto size and dimension limits.
+
+    Both dimensions must be declared and within the geometry bounds;
+    absent or degenerate dimensions cannot prove the image fits the
+    photo geometry, so it travels as a document, which preserves the
+    bytes exactly and has no geometry bounds. The real session and the
+    fake share this choice, so the wire method the fake records is the
+    wire method the real adapter would call.
+    """
+    if len(data) > PHOTO_MAX_BYTES:
+        return False
+    width, height = descriptor.width, descriptor.height
+    if not width or not height:
+        return False
+    if width + height > PHOTO_MAX_DIMENSION_SUM:
+        return False
+    return max(width, height) / min(width, height) <= PHOTO_MAX_RATIO
+
+
+def attachment_upload_name(descriptor) -> str:
+    """The filename one media upload carries when the source declared none.
+
+    The real session and the fake share this fallback so the upload name
+    the fake records can never drift from the wire upload's name.
+    """
+    return descriptor.filename or (
+        "image.jpg" if descriptor.kind == "image" else "attachment"
+    )
+
+
 if TYPE_CHECKING:
     from aiogram.types import Message, MessageReactionUpdated, Update, User
     from medre.core.contracts.typing import TypingUpdate

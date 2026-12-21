@@ -2221,7 +2221,7 @@ async def test_send_attachment_routes_images_to_the_photo_method(bot):
 async def test_send_attachment_routes_out_of_limit_images_to_the_document_method(bot):
     from medre.core.events.attachments import AttachmentDescriptor
 
-    from medre.adapters.telegram.session import PHOTO_MAX_BYTES
+    from medre.adapters.telegram.adapter import PHOTO_MAX_BYTES
 
     session = make_session(bot)
     bot.send_document.return_value = sent_document_message()

@@ -28,7 +28,12 @@ from aiogram.types import (
 from aiogram.utils.token import TokenValidationError
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
-from .adapter import AttachmentFetchRefused, topic_id
+from .adapter import (
+    AttachmentFetchRefused,
+    attachment_upload_name,
+    photo_eligible,
+    topic_id,
+)
 from .config import CONFLICT, REPLY_FALLBACK_TEMPLATE
 
 POLL_SECONDS = 20
@@ -45,32 +50,6 @@ REPLY_TARGET_MISSING = "message to be replied not found"
 # The one definitive Telegram refusal for a file above the Bot API's
 # 20 MB getFile download ceiling.
 FILE_TOO_BIG = "file is too big"
-# Telegram's sendPhoto accepts at most 10 MB photos whose width and
-# height sum to at most 10000 pixels at a width/height ratio between
-# 1/20 and 20; sendDocument accepts 50 MB and preserves the bytes
-# exactly, so retained images outside the photo limits travel as
-# documents — as do images whose dimensions the source never declared.
-PHOTO_MAX_BYTES = 10 * 1024 * 1024
-PHOTO_MAX_DIMENSION_SUM = 10_000
-PHOTO_MAX_RATIO = 20
-
-
-def _photo_eligible(descriptor, data: bytes) -> bool:
-    """Whether an image fits Telegram's sendPhoto size and dimension limits.
-
-    Both dimensions must be declared and within the geometry bounds;
-    absent or degenerate dimensions cannot prove the image fits the
-    photo geometry, so it travels as a document, which preserves the
-    bytes exactly and has no geometry bounds.
-    """
-    if len(data) > PHOTO_MAX_BYTES:
-        return False
-    width, height = descriptor.width, descriptor.height
-    if not width or not height:
-        return False
-    if width + height > PHOTO_MAX_DIMENSION_SUM:
-        return False
-    return max(width, height) / min(width, height) <= PHOTO_MAX_RATIO
 
 
 def carries_media(message: Message) -> bool:
@@ -327,16 +306,14 @@ class TelegramSession:
         an animation from a video, and a plain video would be
         misrepresented on the wire.
         """
-        filename = descriptor.filename or (
-            "image.jpg" if descriptor.kind == "image" else "attachment"
-        )
+        filename = attachment_upload_name(descriptor)
         upload = BufferedInputFile(data, filename=filename)
         request_timeout = max(1, int(timeout_seconds))
 
         async def wire(
             reply_parameters: ReplyParameters | None, caption_text: str
         ) -> Message:
-            if descriptor.kind == "image" and _photo_eligible(descriptor, data):
+            if descriptor.kind == "image" and photo_eligible(descriptor, data):
                 return await self.bot.send_photo(
                     chat,
                     upload,
