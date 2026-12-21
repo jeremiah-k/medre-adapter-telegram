@@ -88,6 +88,11 @@ class NativeAttachment(NamedTuple):
     duration_ms: int | None
 
 
+def topic_id(message) -> int | None:
+    """Read one message's forum topic ID; media and text messages share it."""
+    return message.message_thread_id if message.is_topic_message else None
+
+
 def native_attachment(message) -> NativeAttachment | None:
     """Decode the one primary media item a Bot API message carries.
 
@@ -443,8 +448,6 @@ class TelegramAdapter(AdapterContract):
         await self._admit_message(message)
 
     async def _admit_edit(self, message: Message) -> None:
-        from .session import topic_id
-
         topic = topic_id(message)
         chat = str(message.chat.id)
         thread = str(topic) if topic is not None else None
@@ -558,8 +561,6 @@ class TelegramAdapter(AdapterContract):
         return None
 
     async def _admit_message(self, message: Message) -> None:
-        from .session import topic_id
-
         topic = topic_id(message)
         chat = str(message.chat.id)
         thread = str(topic) if topic is not None else None
@@ -732,8 +733,6 @@ class TelegramAdapter(AdapterContract):
         and integrity on every load, and the refusal path never
         substitutes bytes.
         """
-        from .session import topic_id
-
         descriptor, caption, reply_message_id, _reply_fallback_text = (
             delivery_attachment(result)
         )
@@ -882,8 +881,6 @@ class TelegramAdapter(AdapterContract):
         )
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
-        from .session import topic_id
-
         chat, topic = delivery_destination(result, self._config.chat_allowlist)
         if "attachment" in result.payload:
             return await self._deliver_attachment(result, chat, topic)

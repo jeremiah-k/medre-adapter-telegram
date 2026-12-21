@@ -28,7 +28,7 @@ from aiogram.types import (
 from aiogram.utils.token import TokenValidationError
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
-from .adapter import AttachmentFetchRefused
+from .adapter import AttachmentFetchRefused, topic_id
 from .config import CONFLICT, REPLY_FALLBACK_TEMPLATE
 
 POLL_SECONDS = 20
@@ -64,10 +64,6 @@ def carries_media(message: Message) -> bool:
         or message.video_note
         or message.document
     )
-
-
-def topic_id(message: Message) -> int | None:
-    return message.message_thread_id if message.is_topic_message else None
 
 
 def startup_reason(exc: Exception) -> str:
