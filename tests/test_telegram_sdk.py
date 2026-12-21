@@ -2212,6 +2212,59 @@ async def test_send_attachment_routes_images_to_the_photo_method(bot):
     bot.send_document.assert_not_awaited()
 
 
+async def test_send_attachment_routes_out_of_limit_images_to_the_document_method(bot):
+    from medre.core.events.attachments import AttachmentDescriptor
+
+    from medre.adapters.telegram.session import PHOTO_MAX_BYTES
+
+    session = make_session(bot)
+    bot.send_document.return_value = sent_document_message()
+
+    # A 12 MiB JPEG fits a generic attachment policy but exceeds the
+    # Bot API's 10 MB sendPhoto ceiling; sendDocument accepts it.
+    oversized = AttachmentDescriptor(
+        kind="image",
+        mime_type="image/jpeg",
+        size_bytes=PHOTO_MAX_BYTES + 1,
+        content_ref="sha256:" + "c" * 64,
+    )
+    await session.send_attachment(
+        CHAT,
+        TOPIC,
+        oversized,
+        b"x" * (PHOTO_MAX_BYTES + 1),
+        "",
+        timeout_seconds=60.0,
+    )
+
+    # Telegram also bounds sendPhoto to width+height <= 10000.
+    huge = AttachmentDescriptor(
+        kind="image",
+        mime_type="image/jpeg",
+        size_bytes=1_000_000,
+        width=9_000,
+        height=2_000,
+        content_ref="sha256:" + "d" * 64,
+    )
+    await session.send_attachment(CHAT, TOPIC, huge, b"x", "", timeout_seconds=60.0)
+
+    # ... and to a width/height ratio of at most 20.
+    stretched = AttachmentDescriptor(
+        kind="image",
+        mime_type="image/jpeg",
+        size_bytes=1_000_000,
+        width=400,
+        height=10,
+        content_ref="sha256:" + "e" * 64,
+    )
+    await session.send_attachment(
+        CHAT, TOPIC, stretched, b"x", "", timeout_seconds=60.0
+    )
+
+    assert bot.send_document.await_count == 3
+    bot.send_photo.assert_not_awaited()
+
+
 async def test_send_attachment_degrades_a_missing_reply_target(bot):
     from aiogram.exceptions import TelegramBadRequest
     from medre.core.events.attachments import AttachmentDescriptor

@@ -45,6 +45,30 @@ REPLY_TARGET_MISSING = "message to be replied not found"
 # The one definitive Telegram refusal for a file above the Bot API's
 # 20 MB getFile download ceiling.
 FILE_TOO_BIG = "file is too big"
+# Telegram's sendPhoto accepts at most 10 MB photos whose width and
+# height sum to at most 10000 pixels at a width/height ratio between
+# 1/20 and 20; sendDocument accepts 50 MB and preserves the bytes
+# exactly, so retained images outside the photo limits travel as
+# documents.
+PHOTO_MAX_BYTES = 10 * 1024 * 1024
+PHOTO_MAX_DIMENSION_SUM = 10_000
+PHOTO_MAX_RATIO = 20
+
+
+def _photo_eligible(descriptor, data: bytes) -> bool:
+    """Whether an image fits Telegram's sendPhoto size and dimension limits.
+
+    Source-declared dimensions are checked when usable; unknown or
+    degenerate dimensions leave only the byte bound.
+    """
+    if len(data) > PHOTO_MAX_BYTES:
+        return False
+    width, height = descriptor.width, descriptor.height
+    if not width or not height:
+        return True
+    if width + height > PHOTO_MAX_DIMENSION_SUM:
+        return False
+    return max(width, height) / min(width, height) <= PHOTO_MAX_RATIO
 
 
 def carries_media(message: Message) -> bool:
@@ -302,7 +326,7 @@ class TelegramSession:
         request_timeout = max(1, int(timeout_seconds))
 
         async def wire(reply_parameters: ReplyParameters | None) -> Message:
-            if descriptor.kind == "image":
+            if descriptor.kind == "image" and _photo_eligible(descriptor, data):
                 return await self.bot.send_photo(
                     chat,
                     upload,
