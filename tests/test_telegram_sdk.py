@@ -2021,11 +2021,13 @@ async def test_document_update_admits_attachment_bytes_end_to_end(bot):
 
     bot.session.stream_content = stream
     captured = {}
+    admitted = asyncio.Event()
 
     async def admit(event, provenance, *, attachment=None):
         captured["event"] = event
         captured["provenance"] = provenance
         captured["attachment"] = attachment
+        admitted.set()
         return AdmissionResult(event.event_id, True, provenance, "pending")
 
     adapter = TelegramAdapter(
@@ -2046,7 +2048,9 @@ async def test_document_update_admits_attachment_bytes_end_to_end(bot):
     bot.get_updates.side_effect = poll
     try:
         await asyncio.wait_for(batched.wait(), 4)
-        await asyncio.sleep(0.2)
+        # Synchronize on the admission under test, not on a wall-clock
+        # guess about how long the media gate, fetch, and hashing take.
+        await asyncio.wait_for(admitted.wait(), 4)
     finally:
         await adapter.stop()
     event = captured["event"]
