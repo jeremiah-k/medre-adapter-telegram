@@ -120,11 +120,11 @@ def telegram_file(path="documents/file_1.txt"):
 
 
 def context(**kwargs):
+    kwargs.setdefault("clock", lambda: datetime.now(UTC))
     return AdapterContext(
         adapter_id="telegram_bridge",
         publish_inbound=AsyncMock(),
         logger=logging.getLogger(__name__),
-        clock=lambda: datetime.now(UTC),
         shutdown_event=asyncio.Event(),
         **kwargs,
     )
@@ -611,12 +611,28 @@ async def test_real_storage_lane_binds_edits_and_reactions_by_scope(tmp_path):
 
 
 async def test_poll_receipts_confirm_only_admitted_prefix_and_reset_idle_offset(bot):
+    # One frozen instant anchors the whole test: the context clock and the
+    # wire timestamps derive from it, so a wall-second boundary between
+    # fixture construction and startup cannot reclassify a live message
+    # as recovered (the stale guard floors the start time to the wire's
+    # second granularity and drops strictly-earlier events).
+    started = datetime.now(UTC)
+    wire_second = int(started.timestamp())
     admitted = []
     blocked = asyncio.Event()
     batches = iter(
         [
-            [update(9), update(7, sender=99), update(8)],
-            [update(8), update(9), update(10, topic=43), update(11, bot=True)],
+            [
+                update(9, edited_at=wire_second),
+                update(7, sender=99, edited_at=wire_second),
+                update(8, edited_at=wire_second),
+            ],
+            [
+                update(8, edited_at=wire_second),
+                update(9, edited_at=wire_second),
+                update(10, topic=43, edited_at=wire_second),
+                update(11, bot=True, edited_at=wire_second),
+            ],
             [],
         ]
     )
@@ -648,7 +664,7 @@ async def test_poll_receipts_confirm_only_admitted_prefix_and_reset_idle_offset(
     adapter = TelegramAdapter(
         TelegramConfig("telegram_bridge", (ADDRESS,), "example-secret")
     )
-    await adapter.start(context(admit_inbound=admit))
+    await adapter.start(context(admit_inbound=admit, clock=lambda: started))
     try:
         assert bot.get_updates.await_count == 1
         assert (await adapter.health_check()).health == "healthy"
