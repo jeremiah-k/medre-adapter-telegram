@@ -257,6 +257,22 @@ def test_native_attachment_maps_voice_and_video_note_media():
     assert (decoded.width, decoded.height) == (240, 240)
 
 
+def test_native_attachment_defaults_voice_mime_to_ogg_when_absent():
+    """A voice namespace without a declared mime type still decodes as OGG."""
+    voice = SimpleNamespace(
+        file_id="bare-voice-file-id",
+        file_unique_id="unique-bare-voice",
+        file_size=9000,
+        duration=4,
+    )
+    decoded = native_attachment(media_message(voice=voice))
+    assert decoded.media_type == "voice"
+    assert decoded.kind == "audio"
+    assert decoded.mime_type == "audio/ogg"
+    assert decoded.filename is None
+    assert decoded.duration_ms == 4000
+
+
 def test_native_attachment_drops_domain_invalid_client_metadata():
     """Sender-controlled declared fields ride the client's upload metadata.
 

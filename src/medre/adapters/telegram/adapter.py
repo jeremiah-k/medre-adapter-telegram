@@ -133,9 +133,11 @@ def native_attachment(message) -> NativeAttachment | None:
     A message carries at most one media item, and an animation is
     additionally exposed as a document, so the animation field wins over
     the document twin. Photos arrive as ascending size variants; the
-    largest variant names the file_id and the declared dimensions. Voice
-    notes are OGG/Opus by Bot API definition and video notes carry no
-    MIME field, so their declared MIME types are exact transport facts.
+    largest variant names the file_id and the declared dimensions. A
+    voice note passes the sending client's declared MIME type through
+    and falls back to the OGG/Opus type its Bot API definition implies
+    when the optional field is absent; video notes carry no MIME field,
+    so their declared MIME types are exact transport facts.
     A video note is round: the Bot API reports a single diameter,
     which is both the declared width and the declared height.
 
@@ -210,7 +212,7 @@ def native_attachment(message) -> NativeAttachment | None:
             "voice",
             "audio",
             None,
-            _declared_label(voice.mime_type),
+            _declared_label(getattr(voice, "mime_type", None)) or "audio/ogg",
             _declared_measure(voice.file_size),
             None,
             None,
