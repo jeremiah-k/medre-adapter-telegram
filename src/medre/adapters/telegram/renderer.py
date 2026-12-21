@@ -407,7 +407,9 @@ class TelegramRenderer:
         text, truncated_chars = truncate_text(text, max_text_chars=body_char_budget)
         text, truncated_bytes, _, _ = truncate_text_bytes(text, body_byte_budget)
         was_truncated = truncated_chars or truncated_bytes
-        if has_body and len(text) <= len(rendered_prefix):
+        if (has_body and len(text) <= len(rendered_prefix)) or (
+            apply_prefix and len(text) < len(rendered_prefix)
+        ):
             raise ValueError("Telegram text budget leaves no room for the message body")
 
         content: dict[str, object] = {"text": text}

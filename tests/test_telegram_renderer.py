@@ -1367,6 +1367,32 @@ async def test_retained_captionless_file_still_carries_the_prefix(renderer):
     assert result.metadata["attachment_state"] == "retained"
 
 
+@pytest.mark.parametrize(
+    ("max_text_chars", "max_text_bytes"),
+    [(len("[MA] River: ") - 1, len("[MA] River: "))],
+)
+async def test_cut_prefix_leaves_no_room_for_a_captionless_retained_file(
+    renderer, max_text_chars, max_text_bytes
+):
+    event = file_event({"text": "", "attachment": retained_descriptor_payload()})
+    with pytest.raises(ValueError, match="no room"):
+        await render(
+            renderer,
+            event,
+            max_text_chars=max_text_chars,
+            max_text_bytes=max_text_bytes,
+        )
+
+
+async def test_exact_prefix_budget_still_renders_a_captionless_retained_file(
+    renderer,
+):
+    event = file_event({"text": "", "attachment": retained_descriptor_payload()})
+    result = await render(renderer, event, max_text_chars=len("[MA] River: "))
+    assert result.payload["text"] == "[MA] River: "
+    assert result.metadata["attachment_state"] == "retained"
+
+
 async def test_empty_prefix_leaves_a_captionless_retained_file_untouched(renderer):
     renderer._configs[TARGET] = replace(renderer._configs[TARGET], relay_prefix="")
     event = file_event({"text": "", "attachment": retained_descriptor_payload()})
