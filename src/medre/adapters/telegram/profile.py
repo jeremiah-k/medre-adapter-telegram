@@ -10,6 +10,7 @@ CAPABILITIES = AdapterCapabilities(
     reactions="native",
     edits="fallback",
     deletes="unsupported",
+    attachments=True,
     topic_rooms=True,
     max_text_chars=4_096,
     typing=True,
