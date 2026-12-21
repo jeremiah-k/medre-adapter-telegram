@@ -838,13 +838,12 @@ class TelegramAdapter(AdapterContract):
         # The decode verifies its bytes by downloading them bounded and
         # hashing them; core computes the authoritative content identity
         # from the same bytes it admits atomically. The file event builder
-        # always carries the telegram block this decode extends.
-        telegram_native = (
-            event.metadata.native.data["telegram"]
-            if event.metadata.native is not None
-            else None
-        )
-        native = dict(telegram_native) if isinstance(telegram_native, dict) else {}
+        # always carries the telegram block this decode extends — a missing
+        # block is a builder contract bug, never an empty extension base.
+        assert event.metadata.native is not None
+        telegram_native = event.metadata.native.data["telegram"]
+        assert isinstance(telegram_native, dict)
+        native = dict(telegram_native)
         native["sha256"] = sha256(data).hexdigest()
         event = replace_event(
             event,
