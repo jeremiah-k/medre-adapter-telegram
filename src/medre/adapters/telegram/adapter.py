@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 from medre.core.contracts import (
     AdapterContext,
@@ -29,7 +29,7 @@ from medre.core.ingress.content import (
     AttachmentContentUnavailableError,
     AttachmentTransferPermitTimeoutError,
 )
-from medre.core.ingress.types import InboundAttachmentContent
+from medre.core.ingress.types import InboundAttachmentContent, IngressProvenance
 from msgspec.structs import replace as replace_event
 
 from .config import (
@@ -362,7 +362,9 @@ def delivery_attachment(
             f"Telegram caption must be a string of at most {CAPTION_CHARS_LIMIT} characters"
         )
     reply_message_id = _reply_pair(payload, _ATTACHMENT_PAYLOAD_KEYS)
-    fallback_text = payload.get("reply_fallback_text")
+    # _reply_pair validated the reply pair as all-or-nothing strings, so
+    # the fallback is a string exactly when a reply target is present.
+    fallback_text = cast("str | None", payload.get("reply_fallback_text"))
     # The wire re-send for a missing reply target composes the fallback
     # into the caption, so the combined form must fit the caption bound
     # too — the same fail-closed budget the text delivery path applies.
@@ -560,7 +562,9 @@ class TelegramAdapter(AdapterContract):
             author_id=str(sender.id),
             author_name=sender.full_name,
         )
-        provenance = "recovered" if self._is_stale_event(event) else "live"
+        provenance: IngressProvenance = (
+            "recovered" if self._is_stale_event(event) else "live"
+        )
         try:
             await self.admit_inbound(event, provenance)
         except DuplicateEventError:
@@ -616,7 +620,9 @@ class TelegramAdapter(AdapterContract):
                 actor_id=actor_id,
                 actor_name=actor_name,
             )
-            provenance = "recovered" if self._is_stale_event(event) else "live"
+            provenance: IngressProvenance = (
+                "recovered" if self._is_stale_event(event) else "live"
+            )
             try:
                 await self.admit_inbound(event, provenance)
             except DuplicateEventError:
@@ -677,7 +683,9 @@ class TelegramAdapter(AdapterContract):
             author_name=sender.full_name,
             reply=reply,
         )
-        provenance = "recovered" if self._is_stale_event(event) else "live"
+        provenance: IngressProvenance = (
+            "recovered" if self._is_stale_event(event) else "live"
+        )
         try:
             await self.admit_inbound(event, provenance)
         except DuplicateEventError:
@@ -726,7 +734,9 @@ class TelegramAdapter(AdapterContract):
             media_group_id=message.media_group_id,
             reply=reply,
         )
-        provenance = "recovered" if self._is_stale_event(event) else "live"
+        provenance: IngressProvenance = (
+            "recovered" if self._is_stale_event(event) else "live"
+        )
         if provenance == "recovered":
             await self._admit_without_bytes(
                 event, declared, "history_suppressed", provenance
@@ -744,10 +754,16 @@ class TelegramAdapter(AdapterContract):
         ):
             await self._admit_without_bytes(event, declared, "oversized", provenance)
             return
+        session = self._session
+        if session is None:
+            # stop() may have nulled the session while this admission was
+            # in flight; the poll loop treats the raise as an interrupted
+            # callback and retries, never dereferencing a closed session.
+            raise RuntimeError("Telegram session is unavailable")
         try:
             async with seam.permits.acquire():
                 async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
-                    data = await self._session.fetch_attachment(
+                    data = await session.fetch_attachment(
                         attachment.file_id,
                         max_bytes=seam.policy.max_attachment_bytes,
                         timeout_seconds=seam.policy.transfer_timeout_seconds,
@@ -778,8 +794,14 @@ class TelegramAdapter(AdapterContract):
             return
         # The decode verifies its bytes by downloading them bounded and
         # hashing them; core computes the authoritative content identity
-        # from the same bytes it admits atomically.
-        native = dict(event.metadata.native.data["telegram"])
+        # from the same bytes it admits atomically. The file event builder
+        # always carries the telegram block this decode extends.
+        telegram_native = (
+            event.metadata.native.data["telegram"]
+            if event.metadata.native is not None
+            else None
+        )
+        native = dict(telegram_native) if isinstance(telegram_native, dict) else {}
         native["sha256"] = sha256(data).hexdigest()
         event = replace_event(
             event,
@@ -804,7 +826,7 @@ class TelegramAdapter(AdapterContract):
         event,
         declared: AttachmentDescriptor,
         reason: str,
-        provenance: str,
+        provenance: IngressProvenance,
     ) -> None:
         """Admit the event with the honest unavailable descriptor."""
         payload = dict(event.payload)
@@ -853,7 +875,10 @@ class TelegramAdapter(AdapterContract):
             async with seam.permits.acquire():
                 async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
                     stored = await seam.content.load_for_event(
-                        result.event_id, descriptor.content_ref
+                        result.event_id,
+                        # delivery_attachment proved the descriptor retained,
+                        # and retained content always carries its ref.
+                        cast("str", descriptor.content_ref),
                     )
                     upload_started = True
                     sent = await session.send_attachment(
@@ -1033,8 +1058,10 @@ class TelegramAdapter(AdapterContract):
         ctx = self.ctx
         sink = ctx.report_delivery_feedback if ctx is not None else None
         try:
+            # The reaction branch returned above, so delivery_text proved
+            # the body a string.
             sent = await self._session.send(
-                chat, topic, text, reply_message_id, reply_fallback_text
+                chat, topic, cast("str", text), reply_message_id, reply_fallback_text
             )
         except asyncio.CancelledError:
             # The service may have accepted the request before cancellation.
