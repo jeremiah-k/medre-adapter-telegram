@@ -242,6 +242,36 @@ def test_native_attachment_maps_voice_and_video_note_media():
     assert (decoded.width, decoded.height) == (240, 240)
 
 
+def test_native_attachment_drops_domain_invalid_client_metadata():
+    """Sender-controlled declared fields ride the client's upload metadata.
+
+    The core descriptor domain rejects empty strings and negative or
+    non-integer measurements, and admission serializes the declared
+    payload through that domain; a message whose declared fields fall
+    outside it must decode with those fields dropped instead of raising
+    and wedging the poll loop on redelivery.
+    """
+    media = document(filename="", mime="", size=-5)
+    decoded = native_attachment(media_message(document=media))
+    assert decoded.filename is None
+    assert decoded.mime_type is None
+    assert decoded.size_bytes is None
+
+    animation = SimpleNamespace(
+        file_id="anim-file-id",
+        file_unique_id="unique-anim",
+        file_name="clip.gif",
+        mime_type="video/mp4",
+        file_size=4321,
+        width=320,
+        height=240,
+        duration=-1,
+    )
+    decoded = native_attachment(media_message(animation=animation))
+    assert (decoded.width, decoded.height) == (320, 240)
+    assert decoded.duration_ms is None
+
+
 def video_note(**overrides):
     """Build one video-note stand-in; names match aiogram's ``VideoNote``."""
     fields = {

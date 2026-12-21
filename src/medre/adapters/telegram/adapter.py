@@ -97,6 +97,33 @@ def topic_id(message) -> int | None:
     return message.message_thread_id if message.is_topic_message else None
 
 
+def _declared_label(value: object) -> str | None:
+    """Keep a sender-controlled label only as a usable non-empty string.
+
+    ``file_name`` and ``mime_type`` ride the sending client's upload
+    metadata, and the core descriptor domain rejects anything else: a
+    label outside the domain is dropped here so a crafted message cannot
+    raise at admission and wedge the poll loop on redelivery.
+    """
+    return value if isinstance(value, str) and value else None
+
+
+def _declared_measure(value: object) -> int | None:
+    """Keep a sender-controlled measurement only as a nonnegative int."""
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        else None
+    )
+
+
+def _duration_ms(duration: object) -> int | None:
+    """Scale one Bot API duration into the millisecond descriptor domain."""
+    if isinstance(duration, bool) or not isinstance(duration, int) or duration < 0:
+        return None
+    return duration * 1000
+
+
 def native_attachment(message) -> NativeAttachment | None:
     """Decode the one primary media item a Bot API message carries.
 
@@ -108,6 +135,9 @@ def native_attachment(message) -> NativeAttachment | None:
     MIME field, so their declared MIME types are exact transport facts.
     A video note is round: the Bot API reports a single diameter,
     which is both the declared width and the declared height.
+
+    The declared labels and measurements are sender-controlled, so each
+    is kept only within the core descriptor domain and dropped otherwise.
     """
     animation = message.animation
     if animation is not None:
@@ -116,12 +146,12 @@ def native_attachment(message) -> NativeAttachment | None:
             animation.file_unique_id,
             "animation",
             "video",
-            animation.file_name,
-            animation.mime_type,
-            animation.file_size,
-            animation.width,
-            animation.height,
-            animation.duration * 1000,
+            _declared_label(animation.file_name),
+            _declared_label(animation.mime_type),
+            _declared_measure(animation.file_size),
+            _declared_measure(animation.width),
+            _declared_measure(animation.height),
+            _duration_ms(animation.duration),
         )
     photo = message.photo
     if photo:
@@ -136,9 +166,9 @@ def native_attachment(message) -> NativeAttachment | None:
             "image",
             None,
             "image/jpeg",
-            size.file_size,
-            size.width,
-            size.height,
+            _declared_measure(size.file_size),
+            _declared_measure(size.width),
+            _declared_measure(size.height),
             None,
         )
     video = message.video
@@ -148,12 +178,12 @@ def native_attachment(message) -> NativeAttachment | None:
             video.file_unique_id,
             "video",
             "video",
-            video.file_name,
-            video.mime_type,
-            video.file_size,
-            video.width,
-            video.height,
-            video.duration * 1000,
+            _declared_label(video.file_name),
+            _declared_label(video.mime_type),
+            _declared_measure(video.file_size),
+            _declared_measure(video.width),
+            _declared_measure(video.height),
+            _duration_ms(video.duration),
         )
     audio = message.audio
     if audio is not None:
@@ -162,12 +192,12 @@ def native_attachment(message) -> NativeAttachment | None:
             audio.file_unique_id,
             "audio",
             "audio",
-            audio.file_name,
-            audio.mime_type,
-            audio.file_size,
+            _declared_label(audio.file_name),
+            _declared_label(audio.mime_type),
+            _declared_measure(audio.file_size),
             None,
             None,
-            audio.duration * 1000,
+            _duration_ms(audio.duration),
         )
     voice = message.voice
     if voice is not None:
@@ -178,10 +208,10 @@ def native_attachment(message) -> NativeAttachment | None:
             "audio",
             None,
             "audio/ogg",
-            voice.file_size,
+            _declared_measure(voice.file_size),
             None,
             None,
-            voice.duration * 1000,
+            _duration_ms(voice.duration),
         )
     note = message.video_note
     if note is not None:
@@ -192,10 +222,10 @@ def native_attachment(message) -> NativeAttachment | None:
             "video",
             None,
             None,
-            note.file_size,
-            note.length,
-            note.length,
-            note.duration * 1000,
+            _declared_measure(note.file_size),
+            _declared_measure(note.length),
+            _declared_measure(note.length),
+            _duration_ms(note.duration),
         )
     document = message.document
     if document is not None:
@@ -204,9 +234,9 @@ def native_attachment(message) -> NativeAttachment | None:
             document.file_unique_id,
             "document",
             "file",
-            document.file_name,
-            document.mime_type,
-            document.file_size,
+            _declared_label(document.file_name),
+            _declared_label(document.mime_type),
+            _declared_measure(document.file_size),
             None,
             None,
             None,
