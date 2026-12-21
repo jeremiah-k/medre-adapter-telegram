@@ -29,12 +29,14 @@ from .adapter import (
     TYPING_ACTION_SECONDS,
     attachment_upload_name,
     delivery_attachment,
+    delivery_attachment_seam,
     delivery_destination,
     delivery_reply_fallback,
     delivery_text,
     native_reaction,
     native_reply_id,
     photo_eligible,
+    refuse_stored_content_over_budget,
 )
 from .config import SAMPLE_CHANNEL, parse_address
 from .events import edit_event, fake_event, file_event, reaction_event
@@ -225,11 +227,10 @@ class FakeTelegramAdapter(AdapterContract):
         chat, topic = delivery_destination(result, self.chat_allowlist)
         if "attachment" in result.payload:
             descriptor, _caption, _reply_id, _fallback = delivery_attachment(result)
-            seam = self.ctx.attachments
-            if seam is None:
-                raise AdapterPermanentError(
-                    "Telegram attachment delivery requires the runtime attachment policy"
-                )
+            # The same fail-closed seam gate the real adapter runs: a
+            # stopped, missing, or disabled policy refuses before any
+            # permit or load, however permissive the content loader is.
+            seam = delivery_attachment_seam(self.ctx)
             try:
                 async with seam.permits.acquire():
                     async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
@@ -252,6 +253,10 @@ class FakeTelegramAdapter(AdapterContract):
                 raise AdapterSendError(
                     "Telegram attachment transfer exceeded its deadline"
                 ) from None
+            # The same budget re-measure the real adapter runs before its
+            # wire call, so stored content over the current budget records
+            # nothing.
+            refuse_stored_content_over_budget(seam.policy, stored)
             # The load succeeded, so the fake commits the one record of the
             # transaction here, exactly where the real adapter would have
             # accepted the wire upload: every failure path above raises

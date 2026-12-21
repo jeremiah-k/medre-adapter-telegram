@@ -981,6 +981,68 @@ async def test_delivery_scope_mismatch_refuses_permanently():
         await adapter.deliver(render_result())
 
 
+async def test_delivery_with_disabled_policy_refuses_before_any_load():
+    """A disabled runtime policy refuses the delivery before any transfer.
+
+    Storage verifies the association and integrity of a load but carries
+    no enabled flag and no budget of its own, so a permissive content
+    loader must never substitute for the policy snapshot.
+    """
+    content = SimpleNamespace(
+        load_for_event=AsyncMock(
+            side_effect=lambda event_id, ref: StoredAttachmentContent(
+                content_ref=ref, size_bytes=5, data=b"bytes"
+            )
+        )
+    )
+    seam = attachment_seam(enabled=False, content=content)
+    session = SimpleNamespace(send_attachment=AsyncMock(return_value=sent_message()))
+    adapter, _ = build_adapter(attachments=seam, session=session)
+    with pytest.raises(AdapterPermanentError):
+        await adapter.deliver(render_result())
+    content.load_for_event.assert_not_awaited()
+    session.send_attachment.assert_not_awaited()
+
+
+async def test_delivery_refuses_stored_content_over_the_current_budget():
+    """Stored content the shrunk budget no longer fits never reaches wire.
+
+    The load re-measures its verified bytes against the current policy
+    snapshot before the upload starts, so the outcome is a permanent,
+    deterministic refusal — never an unknown-acceptance replay.
+    """
+    content = SimpleNamespace(
+        load_for_event=AsyncMock(
+            side_effect=lambda event_id, ref: StoredAttachmentContent(
+                content_ref=ref, size_bytes=6, data=b"bigger"
+            )
+        )
+    )
+    seam = attachment_seam(max_attachment_bytes=5, content=content)
+    session = SimpleNamespace(send_attachment=AsyncMock(return_value=sent_message()))
+    adapter, _ = build_adapter(attachments=seam, session=session)
+    with pytest.raises(AdapterPermanentError) as error:
+        await adapter.deliver(render_result())
+    assert "budget" in str(error.value)
+    session.send_attachment.assert_not_awaited()
+
+
+async def test_delivery_at_the_exact_budget_cap_succeeds():
+    content = SimpleNamespace(
+        load_for_event=AsyncMock(
+            side_effect=lambda event_id, ref: StoredAttachmentContent(
+                content_ref=ref, size_bytes=5, data=b"bytes"
+            )
+        )
+    )
+    seam = attachment_seam(max_attachment_bytes=5, content=content)
+    session = SimpleNamespace(send_attachment=AsyncMock(return_value=sent_message()))
+    adapter, _ = build_adapter(attachments=seam, session=session)
+    result = await adapter.deliver(render_result())
+    session.send_attachment.assert_awaited_once()
+    assert result.native_message_id == "77"
+
+
 # ---------------------------------------------------------------------------
 # Fake parity
 # ---------------------------------------------------------------------------
@@ -1029,7 +1091,14 @@ async def test_fake_records_the_wire_method_the_real_session_would_call():
             ]
         )
     )
-    fake = build_fake(attachments=attachment_seam(content=content))
+    fake = build_fake(
+        attachments=attachment_seam(
+            # The photo/document choice is independent of the runtime
+            # budget, so the cap clears the sendPhoto byte ceiling.
+            max_attachment_bytes=PHOTO_MAX_BYTES + 1024,
+            content=content,
+        )
+    )
 
     def image_payload(**extra):
         descriptor = AttachmentDescriptor(
@@ -1167,6 +1236,53 @@ async def test_fake_delivery_requires_the_runtime_seam():
     with pytest.raises(AdapterPermanentError):
         await fake.deliver(render_result())
     assert fake.sent_attachments == []
+
+
+async def test_fake_disabled_policy_refuses_before_any_load():
+    content = SimpleNamespace(
+        load_for_event=AsyncMock(
+            side_effect=lambda event_id, ref: StoredAttachmentContent(
+                content_ref=ref, size_bytes=5, data=b"bytes"
+            )
+        )
+    )
+    seam = attachment_seam(enabled=False, content=content)
+    fake = build_fake(attachments=seam)
+    with pytest.raises(AdapterPermanentError):
+        await fake.deliver(render_result())
+    content.load_for_event.assert_not_awaited()
+    assert fake.sent_attachments == []
+
+
+async def test_fake_refuses_stored_content_over_the_current_budget():
+    content = SimpleNamespace(
+        load_for_event=AsyncMock(
+            side_effect=lambda event_id, ref: StoredAttachmentContent(
+                content_ref=ref, size_bytes=6, data=b"bigger"
+            )
+        )
+    )
+    seam = attachment_seam(max_attachment_bytes=5, content=content)
+    fake = build_fake(attachments=seam)
+    with pytest.raises(AdapterPermanentError):
+        await fake.deliver(render_result())
+    assert fake.sent_attachments == []
+
+
+async def test_fake_at_the_exact_budget_cap_records():
+    content = SimpleNamespace(
+        load_for_event=AsyncMock(
+            side_effect=lambda event_id, ref: StoredAttachmentContent(
+                content_ref=ref, size_bytes=5, data=b"bytes"
+            )
+        )
+    )
+    seam = attachment_seam(max_attachment_bytes=5, content=content)
+    fake = build_fake(attachments=seam)
+    await fake.deliver(render_result())
+    assert fake.sent_attachments == [
+        (int(PLAIN), None, "file", "notes.txt", 5, "document")
+    ]
 
 
 def test_fake_makes_declared_and_unavailable_file_events():

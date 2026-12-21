@@ -27,7 +27,10 @@ from medre.core.events.attachments import (
 from medre.core.events.canonical import NativeRef
 from medre.core.ingress.content import (
     AttachmentContentUnavailableError,
+    AttachmentPolicyState,
+    AttachmentRuntimeSeam,
     AttachmentTransferPermitTimeoutError,
+    StoredAttachmentContent,
 )
 from medre.core.ingress.types import InboundAttachmentContent, IngressProvenance
 from msgspec.structs import replace as replace_event
@@ -475,6 +478,46 @@ def attachment_upload_name(descriptor) -> str:
     )
 
 
+def delivery_attachment_seam(ctx: AdapterContext | None) -> AttachmentRuntimeSeam:
+    """Resolve the runtime seam one attachment delivery requires, fail closed.
+
+    The real adapter and the fake share this gate: a stopped context, a
+    missing policy snapshot, or a disabled one refuses the delivery
+    permanently before any permit, load, or wire call. A permissive
+    content loader never substitutes for the policy snapshot — storage
+    re-verifies the association and integrity on every load but carries
+    no enabled flag and no budget of its own.
+    """
+    seam = ctx.attachments if ctx is not None else None
+    if seam is None:
+        raise AdapterPermanentError(
+            "Telegram attachment delivery requires the runtime attachment policy"
+        )
+    if not seam.policy.enabled:
+        raise AdapterPermanentError(
+            "Telegram attachment delivery requires an enabled attachment policy"
+        )
+    return seam
+
+
+def refuse_stored_content_over_budget(
+    policy: AttachmentPolicyState, stored: StoredAttachmentContent
+) -> None:
+    """Refuse stored content the current attachment budget no longer fits.
+
+    Content retained under a larger budget must not reach the wire after
+    the budget shrinks, so the delivery path re-measures every verified
+    load against the current policy snapshot — the real adapter before
+    its wire call starts, the fake before its record commits. The
+    refusal is permanent: replaying the same load against the same
+    policy cannot fit.
+    """
+    if stored.size_bytes > policy.max_attachment_bytes:
+        raise AdapterPermanentError(
+            "Telegram attachment content exceeds the configured attachment budget"
+        )
+
+
 if TYPE_CHECKING:
     from aiogram.types import Message, MessageReactionUpdated, Update, User
     from medre.core.contracts.typing import TypingUpdate
@@ -847,11 +890,14 @@ class TelegramAdapter(AdapterContract):
 
         The bytes load from storage under one transfer permit and one
         policy deadline that also covers the wire call, so a slow upload
-        counts against the same budget as its fetch. Images within the
-        photo limits travel as photos, the rest as documents; content
-        that fails to load is a permanent refusal — storage re-verifies
-        the association and integrity on every load, and the refusal
-        path never substitutes bytes.
+        counts against the same budget as its fetch. The shared seam gate
+        refuses a missing or disabled policy before any transfer, and the
+        load re-measures its verified bytes against the current policy
+        snapshot, so content retained under a larger budget never reaches
+        the wire. Images within the photo limits travel as photos, the
+        rest as documents; content that fails to load is a permanent
+        refusal — storage re-verifies the association and integrity on
+        every load, and the refusal path never substitutes bytes.
         """
         descriptor, caption, reply_message_id, reply_fallback_text = (
             delivery_attachment(result)
@@ -863,11 +909,7 @@ class TelegramAdapter(AdapterContract):
         if session is None or not self._accepting:
             raise AdapterSendError("Telegram session is unavailable")
         ctx = self.ctx
-        seam = ctx.attachments if ctx is not None else None
-        if seam is None:
-            raise AdapterPermanentError(
-                "Telegram attachment delivery requires the runtime attachment policy"
-            )
+        seam = delivery_attachment_seam(ctx)
         provenance = result.attempt_provenance
         sink = ctx.report_delivery_feedback if ctx is not None else None
         upload_started = False
@@ -880,6 +922,7 @@ class TelegramAdapter(AdapterContract):
                         # and retained content always carries its ref.
                         cast("str", descriptor.content_ref),
                     )
+                    refuse_stored_content_over_budget(seam.policy, stored)
                     upload_started = True
                     sent = await session.send_attachment(
                         chat,
