@@ -2095,7 +2095,10 @@ async def test_fetch_attachment_refuses_past_the_byte_cap(bot):
     consumed = []
 
     async def stream(url=None, timeout=30, chunk_size=65536, raise_for_status=True):
-        for piece in (b"12345", b"67890"):
+        # The third chunk sits beyond the cap and must never be consumed:
+        # the fetch has to stop reading at the cap instead of checking the
+        # buffer size only after the whole stream was buffered.
+        for piece in (b"12345", b"67890", b"UNREACHED"):
             consumed.append(piece)
             yield piece
 
@@ -2268,3 +2271,22 @@ async def test_send_attachment_refusals_stay_terminal(bot):
         await session.send_attachment(
             CHAT, TOPIC, descriptor, b"x", "", timeout_seconds=60.0
         )
+
+    bot.send_document.reset_mock()
+    bot.send_document.side_effect = TelegramBadRequest(
+        method=None, message="Bad Request: caption is too long"
+    )
+    # An unrelated Bad Request with a reply target set must stay terminal:
+    # retrying without reply_parameters would silently drop the reply
+    # context, so the guard re-raises before any degraded re-send.
+    with pytest.raises(AdapterPermanentError):
+        await session.send_attachment(
+            CHAT,
+            TOPIC,
+            descriptor,
+            b"x",
+            "",
+            reply_message_id=555,
+            timeout_seconds=60.0,
+        )
+    assert bot.send_document.await_count == 1
