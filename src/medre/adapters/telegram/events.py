@@ -82,6 +82,75 @@ def message_event(
     )
 
 
+def file_event(
+    adapter_id: str,
+    *,
+    chat_id: str,
+    thread_id: str | None,
+    message_id: str,
+    caption: str,
+    timestamp: datetime,
+    author_id: str,
+    author_name: str,
+    descriptor_payload: dict[str, object],
+    media_type: str,
+    file_unique_id: str,
+    sha256_digest: str | None = None,
+    media_group_id: str | None = None,
+    reply: NativeRef | None = None,
+) -> CanonicalEvent:
+    """Build the canonical ``message.file`` event for one media message.
+
+    A Bot API message carries at most one primary attachment, so the event
+    is named by the message itself: the same chat-scoped ID space as text
+    messages, which never share a message ID with a media item. The
+    payload carries the caption (empty without one) plus the declared
+    attachment descriptor; the verified digest rides the native namespace
+    as decode evidence while core computes the authoritative content
+    identity from the admitted bytes.
+    """
+    address = chat_id if thread_id is None else f"{chat_id}/{thread_id}"
+    relations: tuple[EventRelation, ...] = ()
+    if reply is not None:
+        relations = (
+            EventRelation(
+                relation_type="reply",
+                target_event_id=None,
+                target_native_ref=reply,
+                key=None,
+                fallback_text=None,
+            ),
+        )
+    native: dict[str, object] = {
+        "schema_version": 1,
+        "author_id": author_id,
+        "author_name": author_name,
+        "media_type": media_type,
+        "file_unique_id": file_unique_id,
+    }
+    if media_group_id is not None:
+        # Album members share a media_group_id; each member still arrives
+        # as its own message with its own attachment and canonical event.
+        native["media_group_id"] = media_group_id
+    if sha256_digest is not None:
+        native["sha256"] = sha256_digest
+    return CanonicalEvent(
+        event_id=f"telegram:{adapter_id}:{chat_id}:{message_id}",
+        event_kind=EventKind.MESSAGE_FILE,
+        schema_version=1,
+        timestamp=timestamp,
+        source_adapter=adapter_id,
+        source_transport_id="telegram",
+        source_channel_id=address,
+        parent_event_id=None,
+        lineage=(),
+        relations=relations,
+        payload={"text": caption, "attachment": descriptor_payload},
+        metadata=EventMetadata(native=NativeMetadata(data={"telegram": native})),
+        source_native_ref=NativeRef(adapter_id, chat_id, message_id, thread_id),
+    )
+
+
 def edit_event_id(
     adapter_id: str,
     *,

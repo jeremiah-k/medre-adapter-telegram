@@ -20,7 +20,10 @@ Discord, ``MC`` MeshCore, ``MT`` Meshtastic, ``LX`` LXMF, ``XM`` XMPP,
 ``SC`` SimpleX, ``CM`` Chatmail). Same-transport sources and sources
 with no projected platform render the untagged ``{sender}: ``. An
 explicitly empty ``relay_prefix`` disables attribution entirely; any
-other string is a strict custom template.
+other string is a strict custom template. Retained attachments carry
+the prefix on the media caption, so even a captionless file stays
+attributed; an unavailable descriptor renders the readable
+description as text and takes the prefix the same way.
 
 Telegram bounds one message to 4096 characters, and the adapter's
 delivery gate refuses longer bodies. The renderer therefore truncates
@@ -50,6 +53,10 @@ from typing import TYPE_CHECKING, Any, Mapping, cast
 
 from medre.adapters.metadata import project_source_fields
 from medre.core.events import CanonicalEvent, EventKind
+from medre.core.events.attachments import (
+    AttachmentDescriptor,
+    attachment_descriptor_from_event_payload,
+)
 from medre.core.rendering.attribution import (
     TRUNCATABLE_RELAY_LABELS,
     format_checked_relay_prefix,
@@ -75,6 +82,7 @@ from medre.core.rendering.text_helpers import (
 from msgspec.structs import replace as replace_event
 
 from .config import (
+    CAPTION_CHARS_LIMIT,
     REPLY_FALLBACK_TEMPLATE,
     parse_address,
     parse_message_id,
@@ -92,6 +100,22 @@ _TEXT_RENDERER = TextRenderer()
 # capability declaration (``CAPABILITIES.max_text_chars``) and delivery
 # gate enforce the same bound.
 TEXT_CHARS_LIMIT = 4_096
+
+
+def _attachment_description(descriptor: AttachmentDescriptor) -> str:
+    """Compose the deterministic readable line for unretained content.
+
+    Content is never fabricated: an unavailable descriptor describes the
+    attachment honestly — kind, filename when the source declared one,
+    and the source-declared size — and carries no usable content.
+    """
+    head = (
+        descriptor.kind
+        if descriptor.filename is None
+        else f"{descriptor.kind}: {descriptor.filename}"
+    )
+    size = "" if descriptor.size_bytes is None else f", {descriptor.size_bytes} bytes"
+    return f"[{head}{size}; unavailable]"
 
 
 def _fact_matches_route_scope(relation: EventRelation, topic: int | None) -> bool:
@@ -205,7 +229,10 @@ class TelegramRenderer:
         return (
             ctx.target_platform == self._PLATFORM
             and ctx.target_adapter in self._configs
-            and _TEXT_RENDERER.can_render(event, ctx)
+            and (
+                _TEXT_RENDERER.can_render(event, ctx)
+                or event.event_kind == EventKind.MESSAGE_FILE
+            )
         )
 
     async def render(
@@ -260,9 +287,31 @@ class TelegramRenderer:
             text = extract_event_text(event)
         is_fallback = ctx.delivery_strategy == "fallback_text"
 
+        # A message.file event carries its attachment descriptor in the
+        # canonical payload. Retained content rides the payload to the
+        # adapter's delivery seam; unretained content renders as the
+        # honest readable description plus any caption instead.
+        file_descriptor = (
+            attachment_descriptor_from_event_payload(event.payload)
+            if event.event_kind == EventKind.MESSAGE_FILE
+            else None
+        )
+        attachment_state: str | None = None
+        if file_descriptor is not None:
+            attachment_state = "retained" if file_descriptor.retained else "unavailable"
+            if not file_descriptor.retained:
+                description = _attachment_description(file_descriptor)
+                text = f"{description}\n{text}" if text else description
+
         prefix_template = adapter_config.relay_prefix
         has_body = bool(text)
-        apply_prefix = prefix_template != "" and bool(text.strip())
+        # A retained attachment is content even without a caption: the
+        # media call still delivers it, so the attribution prefix rides
+        # the caption and the source sender stays identifiable. An
+        # explicitly empty relay_prefix remains the opt-out.
+        apply_prefix = prefix_template != "" and (
+            bool(text.strip()) or attachment_state == "retained"
+        )
         resolved_prefix_template = ""
         rendered_prefix = ""
         prefix_formatting_error: str | None = None
@@ -311,10 +360,18 @@ class TelegramRenderer:
                 raise ValueError(f"Invalid relay_prefix: {prefix_formatting_error}")
             text = rendered_prefix + text
 
-        selected_max_text_chars = (
-            ctx.max_text_chars if ctx.max_text_chars is not None else TEXT_CHARS_LIMIT
+        # A retained attachment carries its caption on the media call,
+        # which enforces the tighter Bot API caption bound (1024
+        # characters, tighter than the 4096-character message budget);
+        # an unavailable descriptor renders as plain text and keeps the
+        # full message budget.
+        char_bound = (
+            CAPTION_CHARS_LIMIT if attachment_state == "retained" else TEXT_CHARS_LIMIT
         )
-        max_text_chars = max(0, min(selected_max_text_chars, TEXT_CHARS_LIMIT))
+        selected_max_text_chars = (
+            ctx.max_text_chars if ctx.max_text_chars is not None else char_bound
+        )
+        max_text_chars = max(0, min(selected_max_text_chars, char_bound))
 
         original_length = len(text)
         if reply_binding is not None:
@@ -326,11 +383,23 @@ class TelegramRenderer:
             wrapper = REPLY_FALLBACK_TEMPLATE.format(quote="", text="")
             wrapper_chars = len(wrapper)
             wrapper_bytes = len(wrapper.encode("utf-8"))
-            body_char_budget = max(0, max_text_chars - wrapper_chars)
+            if max_text_chars < wrapper_chars or (
+                ctx.max_text_bytes is not None and ctx.max_text_bytes < wrapper_bytes
+            ):
+                # The degraded re-send for a refused reply target carries
+                # the fixed wrapper alone; a budget smaller than that can
+                # never deliver the bound reply in budget, so the payload
+                # is rejected instead of emitting a caption that grows
+                # past the budget on degradation.
+                raise ValueError(
+                    "Telegram text budget leaves no room for the reply "
+                    "fallback wrapper"
+                )
+            body_char_budget = max_text_chars - wrapper_chars
             body_byte_budget = (
                 None
                 if ctx.max_text_bytes is None
-                else max(0, ctx.max_text_bytes - wrapper_bytes)
+                else ctx.max_text_bytes - wrapper_bytes
             )
         else:
             body_char_budget = max_text_chars
@@ -338,10 +407,14 @@ class TelegramRenderer:
         text, truncated_chars = truncate_text(text, max_text_chars=body_char_budget)
         text, truncated_bytes, _, _ = truncate_text_bytes(text, body_byte_budget)
         was_truncated = truncated_chars or truncated_bytes
-        if has_body and len(text) <= len(rendered_prefix):
+        if (has_body and len(text) <= len(rendered_prefix)) or (
+            apply_prefix and len(text) < len(rendered_prefix)
+        ):
             raise ValueError("Telegram text budget leaves no room for the message body")
 
         content: dict[str, object] = {"text": text}
+        if attachment_state == "retained":
+            content["attachment"] = file_descriptor.to_payload()
         metadata: dict[str, object] = {
             "renderer": self.name,
             "original_length": original_length,
@@ -349,6 +422,8 @@ class TelegramRenderer:
             "max_text_chars": max_text_chars,
             "truncated": was_truncated,
         }
+        if attachment_state is not None:
+            metadata["attachment_state"] = attachment_state
         if reply_binding is not None:
             fallback_quote = " ".join(relation_target_display(reply_relation).split())
             quote_char_budget = max(0, max_text_chars - len(text) - wrapper_chars)

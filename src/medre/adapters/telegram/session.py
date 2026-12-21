@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from typing import NamedTuple
 
@@ -18,6 +19,7 @@ from aiogram.exceptions import (
     TelegramUnauthorizedError,
 )
 from aiogram.types import (
+    BufferedInputFile,
     LinkPreviewOptions,
     Message,
     ReactionTypeEmoji,
@@ -27,6 +29,12 @@ from aiogram.types import (
 from aiogram.utils.token import TokenValidationError
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
+from .adapter import (
+    AttachmentFetchRefused,
+    attachment_upload_name,
+    photo_eligible,
+    topic_id,
+)
 from .config import CONFLICT, REPLY_FALLBACK_TEMPLATE
 
 POLL_SECONDS = 20
@@ -36,13 +44,32 @@ START_TIMEOUT = 15
 SEND_TIMEOUT = 8
 MAX_RETRY_DELAY = 60.0
 SUPPORTED_CHATS = {"private", "group", "supergroup"}
+DOWNLOAD_CHUNK_BYTES = 65_536
 # The one definitive Telegram refusal for a reply target that no longer
 # exists; every other Bad Request is unrelated and stays terminal.
 REPLY_TARGET_MISSING = "message to be replied not found"
+# The one definitive Telegram refusal for a file above the Bot API's
+# 20 MB getFile download ceiling.
+FILE_TOO_BIG = "file is too big"
 
 
-def topic_id(message: Message) -> int | None:
-    return message.message_thread_id if message.is_topic_message else None
+def carries_media(message: Message) -> bool:
+    """Whether the message carries a decodable primary media item.
+
+    A message with media has no ``text`` body — media captions ride the
+    ``caption`` field — so the plain-text gate would drop every file
+    message. Unsupported media (stickers, dice, service items) still
+    carries none of these fields and stays out of ingress.
+    """
+    return bool(
+        message.animation
+        or message.photo
+        or message.video
+        or message.audio
+        or message.voice
+        or message.video_note
+        or message.document
+    )
 
 
 def startup_reason(exc: Exception) -> str:
@@ -169,7 +196,7 @@ class TelegramSession:
         if (
             message is not None
             and message.chat.type in SUPPORTED_CHATS
-            and message.text
+            and (message.text or message.caption or carries_media(message))
             and message.from_user is not None
             and not message.from_user.is_bot
             and message.from_user.id != self._self_id
@@ -191,6 +218,169 @@ class TelegramSession:
         finally:
             self.healthy = False
             await self.bot.session.close()
+
+    async def fetch_attachment(
+        self,
+        file_id: str,
+        *,
+        max_bytes: int,
+        timeout_seconds: float,
+    ) -> bytes:
+        """Download one bot-received file, bounded to *max_bytes*.
+
+        The Bot API hands out file metadata through ``getFile`` (with its
+        20 MB server-side download ceiling) and the bytes through a
+        short-lived ``file_path`` URL. Telegram supplies no content
+        checksum, so the decode verifies by streaming that URL in bounded
+        chunks — an accumulation past the cap refuses before the bytes
+        can be returned or hashed, and the caller's digest over the
+        verified bytes completes the verification route. A refused fetch
+        raises :class:`AttachmentFetchRefused` with the canonical
+        unavailable reason; transport-level failures propagate so the
+        poll loop's own backoff owns the retry.
+        """
+        budget = math.ceil(timeout_seconds)
+        try:
+            file = await self.bot.get_file(file_id, request_timeout=budget)
+            if file.file_path is None:
+                raise AttachmentFetchRefused("malformed_source")
+            url = self.bot.session.api.file_url(self.bot.token, file.file_path)
+            buffer = bytearray()
+            async for chunk in self.bot.session.stream_content(
+                url=url,
+                timeout=budget,
+                chunk_size=DOWNLOAD_CHUNK_BYTES,
+                raise_for_status=True,
+            ):
+                buffer.extend(chunk)
+                if len(buffer) > max_bytes:
+                    raise AttachmentFetchRefused("oversized")
+            return bytes(buffer)
+        except TelegramBadRequest as exc:
+            if FILE_TOO_BIG in str(exc).lower():
+                raise AttachmentFetchRefused("oversized") from None
+            raise AttachmentFetchRefused("content_missing") from None
+
+    def _reply_parameters(
+        self, chat: int, reply_message_id: int | None, topic: int | None
+    ) -> ReplyParameters | None:
+        if reply_message_id is None:
+            return None
+        return ReplyParameters(
+            chat_id=chat,
+            message_id=reply_message_id,
+            allow_sending_without_reply=False if topic is None else None,
+        )
+
+    async def send_attachment(
+        self,
+        chat: int,
+        topic: int | None,
+        descriptor,
+        data: bytes,
+        caption: str,
+        reply_message_id: int | None = None,
+        reply_fallback_text: str | None = None,
+        *,
+        timeout_seconds: float,
+    ) -> SendOutcome:
+        """Upload one retained attachment as a photo or document.
+
+        Images within Telegram's photo limits travel through
+        ``sendPhoto``; every other descriptor kind — and images outside
+        the photo size or dimension bounds, or without declared
+        dimensions — travels through ``sendDocument``, which preserves
+        the bytes exactly and carries the source filename. The caption
+        rides the media call's own caption field (0-1024 characters,
+        enforced by the shared delivery gate), replies bind with the
+        same chat-scoped ``ReplyParameters`` as text sends, and a
+        deleted reply target
+        degrades to one standalone re-send that composes the budgeted
+        ``reply_fallback_text`` into the caption in the renderer's
+        inline ``[replying to: ...]`` shape so the delivered media
+        keeps the reply context; any other refusal stays terminal, and
+        the outcome marks the re-send as ``reply_degraded``.
+
+        The caller owns the transfer deadline (the attachment policy
+        snapshot); *timeout_seconds* bounds the SDK call itself. Send
+        animations stay out: no canonical descriptor kind distinguishes
+        an animation from a video, and a plain video would be
+        misrepresented on the wire.
+        """
+        filename = attachment_upload_name(descriptor)
+        upload = BufferedInputFile(data, filename=filename)
+        request_timeout = math.ceil(timeout_seconds)
+
+        async def wire(
+            reply_parameters: ReplyParameters | None, caption_text: str
+        ) -> Message:
+            if descriptor.kind == "image" and photo_eligible(descriptor, data):
+                return await self.bot.send_photo(
+                    chat,
+                    upload,
+                    caption=caption_text or None,
+                    message_thread_id=topic,
+                    parse_mode=None,
+                    reply_parameters=reply_parameters,
+                    request_timeout=request_timeout,
+                )
+            return await self.bot.send_document(
+                chat,
+                upload,
+                caption=caption_text or None,
+                message_thread_id=topic,
+                parse_mode=None,
+                reply_parameters=reply_parameters,
+                request_timeout=request_timeout,
+            )
+
+        reply_parameters = self._reply_parameters(chat, reply_message_id, topic)
+        reply_degraded = False
+        try:
+            try:
+                message = await wire(reply_parameters, caption)
+            except TelegramBadRequest as exc:
+                if reply_parameters is None or REPLY_TARGET_MISSING not in str(exc):
+                    raise
+                reply_degraded = True
+                # The deleted target refused the reply; re-send the
+                # attachment standalone once, composing the budgeted
+                # reply fallback into the caption so the delivered media
+                # keeps the reply context. The renderer emits "" when
+                # the quote budget is 0 and the delivery gate passes the
+                # empty string through: only an absent fallback skips
+                # the wrapper.
+                degraded_caption = (
+                    REPLY_FALLBACK_TEMPLATE.format(
+                        quote=reply_fallback_text, text=caption
+                    )
+                    if reply_fallback_text is not None
+                    else caption
+                )
+                message = await wire(None, degraded_caption)
+        except TelegramRetryAfter as exc:
+            raise AdapterSendError(
+                "Telegram requested a retry delay", retry_after_seconds=exc.retry_after
+            ) from None
+        except TelegramMigrateToChat as exc:
+            raise AdapterPermanentError(
+                f"Telegram group migrated; update the configured chat ID to {exc.migrate_to_chat_id}"
+            ) from None
+        except (
+            TelegramBadRequest,
+            TelegramForbiddenError,
+            TelegramNotFound,
+            TelegramUnauthorizedError,
+        ):
+            raise AdapterPermanentError(
+                "Telegram rejected the attachment; check bot access, the chat "
+                "or topic ID, and the caption"
+            ) from None
+        except Exception:
+            raise AdapterPermanentError(
+                "Telegram attachment acceptance is unknown; inspect the chat before replay"
+            ) from None
+        return SendOutcome(message, reply_degraded)
 
     async def send(
         self,
@@ -220,15 +410,7 @@ class TelegramSession:
         forum-topic API treats the flag as always false, so topics and
         ordinary chats take the same path.
         """
-        reply_parameters = (
-            ReplyParameters(
-                chat_id=chat,
-                message_id=reply_message_id,
-                allow_sending_without_reply=False if topic is None else None,
-            )
-            if reply_message_id is not None
-            else None
-        )
+        reply_parameters = self._reply_parameters(chat, reply_message_id, topic)
         reply_degraded = False
         try:
             async with asyncio.timeout(SEND_TIMEOUT):

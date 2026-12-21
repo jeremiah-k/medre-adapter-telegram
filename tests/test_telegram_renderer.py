@@ -146,9 +146,8 @@ async def render(renderer, event=None, **ctx_overrides):
     )
 
 
-@pytest.mark.parametrize("kind", [EventKind.SYSTEM_AUDIT, EventKind.MESSAGE_FILE])
-def test_non_text_event_does_not_select_renderer(renderer, kind):
-    event = replace_event(message(), event_kind=kind)
+def test_non_chat_message_kinds_stay_unrendered_for_text_gates(renderer):
+    event = replace_event(message(), event_kind=EventKind.SYSTEM_AUDIT)
     ctx = RenderingContext(
         target_adapter=TARGET,
         target_platform="telegram",
@@ -156,6 +155,16 @@ def test_non_text_event_does_not_select_renderer(renderer, kind):
     )
     assert not renderer.can_render(event, ctx)
     assert renderer.can_render(message(), ctx)
+
+
+def test_file_events_select_the_renderer(renderer):
+    event = file_event({"text": "the doc", "attachment": retained_descriptor_payload()})
+    ctx = RenderingContext(
+        target_adapter=TARGET,
+        target_platform="telegram",
+        delivery_strategy="direct",
+    )
+    assert renderer.can_render(event, ctx)
 
 
 async def test_matrix_source_renders_origin_code_with_label(renderer):
@@ -507,6 +516,22 @@ async def test_oversized_bound_body_yields_bytes_to_the_fallback_wrapper(rendere
     assert result.payload["reply_fallback_text"] == ""
     assert len(composed.encode()) <= 80
     assert result.metadata["reply_fallback_truncated"] is True
+
+
+async def test_budget_below_the_fallback_wrapper_rejects_the_bound_reply(renderer):
+    renderer._configs[TARGET] = replace(renderer._configs[TARGET], relay_prefix="")
+    event = file_event(
+        {"text": "", "attachment": retained_descriptor_payload()},
+        relations=(reply_relation(),),
+    )
+    # The degraded re-send for a refused reply target carries the fixed
+    # wrapper alone, so a budget smaller than that wrapper can never
+    # deliver the bound reply in budget: the renderer rejects the payload
+    # instead of emitting an empty caption that grows past the budget.
+    with pytest.raises(ValueError, match="reply fallback wrapper"):
+        await render(renderer, event, max_text_chars=8, target_channel=CHANNEL)
+    with pytest.raises(ValueError, match="reply fallback wrapper"):
+        await render(renderer, event, max_text_bytes=8, target_channel=CHANNEL)
 
 
 async def test_unrepresented_relations_still_report_their_fallback(renderer):
@@ -1277,3 +1302,185 @@ async def test_fake_produced_ids_round_trip_as_native_reply_targets(renderer):
         assert replayed.native_message_id.isdigit()
     finally:
         await fake.stop()
+
+
+# ---------------------------------------------------------------------------
+# Attachment payloads
+# ---------------------------------------------------------------------------
+
+
+def file_event(payload, *, relations=()):
+    return CanonicalEvent(
+        event_id="file-evt",
+        event_kind=EventKind.MESSAGE_FILE,
+        schema_version=1,
+        timestamp=datetime.now(timezone.utc),
+        source_adapter="source",
+        source_transport_id="matrix",
+        source_channel_id="!room:example.org",
+        parent_event_id=None,
+        lineage=(),
+        relations=relations,
+        payload=payload,
+        metadata=EventMetadata(
+            native=NativeMetadata(data={"matrix": {"sender": "@sam:example.org"}})
+        ),
+    )
+
+
+def retained_descriptor_payload(**overrides):
+    descriptor = {
+        "kind": "file",
+        "filename": "notes.txt",
+        "mime_type": "text/plain",
+        "size_bytes": 12345,
+        "content_ref": "sha256:" + "a" * 64,
+    }
+    descriptor.update(overrides)
+    return descriptor
+
+
+async def test_retained_file_renders_the_attachment_payload(renderer):
+    event = file_event({"text": "the doc", "attachment": retained_descriptor_payload()})
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    assert result.payload["attachment"] == retained_descriptor_payload()
+    assert result.payload["text"] == "[MA] River: the doc"
+    assert result.metadata["attachment_state"] == "retained"
+
+
+async def test_retained_captionless_file_still_carries_the_prefix(renderer):
+    event = file_event({"text": "", "attachment": retained_descriptor_payload()})
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    # A retained file is content even without a caption, so the sender
+    # attribution rides the media caption instead of being skipped.
+    assert result.payload["attachment"] == retained_descriptor_payload()
+    assert result.payload["text"] == "[MA] River: "
+    assert result.metadata["relay_prefix_rendered"] == "[MA] River: "
+    assert result.metadata["attachment_state"] == "retained"
+
+
+@pytest.mark.parametrize(
+    ("max_text_chars", "max_text_bytes"),
+    [(len("[MA] River: ") - 1, len("[MA] River: "))],
+)
+async def test_cut_prefix_leaves_no_room_for_a_captionless_retained_file(
+    renderer, max_text_chars, max_text_bytes
+):
+    event = file_event({"text": "", "attachment": retained_descriptor_payload()})
+    with pytest.raises(ValueError, match="no room"):
+        await render(
+            renderer,
+            event,
+            max_text_chars=max_text_chars,
+            max_text_bytes=max_text_bytes,
+        )
+
+
+async def test_exact_prefix_budget_still_renders_a_captionless_retained_file(
+    renderer,
+):
+    event = file_event({"text": "", "attachment": retained_descriptor_payload()})
+    result = await render(renderer, event, max_text_chars=len("[MA] River: "))
+    assert result.payload["text"] == "[MA] River: "
+    assert result.metadata["attachment_state"] == "retained"
+
+
+async def test_empty_prefix_leaves_a_captionless_retained_file_untouched(renderer):
+    renderer._configs[TARGET] = replace(renderer._configs[TARGET], relay_prefix="")
+    event = file_event({"text": "", "attachment": retained_descriptor_payload()})
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    # An explicitly empty relay_prefix is the attribution opt-out, also
+    # for a captionless retained file.
+    assert result.payload["attachment"] == retained_descriptor_payload()
+    assert result.payload["text"] == ""
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+async def test_unavailable_file_renders_the_readable_description(renderer):
+    event = file_event(
+        {
+            "text": "look",
+            "attachment": {
+                "kind": "file",
+                "filename": "notes.txt",
+                "size_bytes": 12345,
+                "unavailable_reason": "oversized",
+            },
+        }
+    )
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    assert "attachment" not in result.payload
+    assert result.payload["text"] == (
+        "[MA] River: [file: notes.txt, 12345 bytes; unavailable]\nlook"
+    )
+    assert result.metadata["attachment_state"] == "unavailable"
+
+
+async def test_caption_budget_is_the_telegram_caption_limit(renderer):
+    event = file_event(
+        {"text": "x" * 2_000, "attachment": retained_descriptor_payload()}
+    )
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    assert len(result.payload["text"]) == 1_024
+    assert result.truncated is True
+
+
+async def test_unavailable_caption_keeps_the_text_budget(renderer):
+    event = file_event(
+        {
+            "text": "x" * 2_000,
+            "attachment": {
+                "kind": "file",
+                "filename": "notes.txt",
+                "size_bytes": 12345,
+                "unavailable_reason": "oversized",
+            },
+        }
+    )
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    # An unavailable descriptor renders as plain text, so the caption
+    # bound must not truncate it to the 1024-character media caption limit.
+    assert "attachment" not in result.payload
+    assert len(result.payload["text"]) > 1_024
+    assert result.truncated is False
+
+
+async def test_file_reply_renders_the_native_reply_pair(renderer):
+    relation = reply_relation(replace_event(BOUND_FACT, native_thread_id=None))
+    event = file_event(
+        {"text": "the doc", "attachment": retained_descriptor_payload()},
+        relations=(relation,),
+    )
+    ctx = {"delivery_strategy": "direct", "target_channel": CHANNEL}
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+        **ctx,
+    )
+    assert result.payload["reply_native_ref"] == REPLY_ID
+    assert result.payload["attachment"] == retained_descriptor_payload()
