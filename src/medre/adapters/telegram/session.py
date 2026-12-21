@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from typing import NamedTuple
 
@@ -238,7 +239,7 @@ class TelegramSession:
         unavailable reason; transport-level failures propagate so the
         poll loop's own backoff owns the retry.
         """
-        budget = max(1, int(timeout_seconds))
+        budget = math.ceil(timeout_seconds)
         try:
             file = await self.bot.get_file(file_id, request_timeout=budget)
             if file.file_path is None:
@@ -308,7 +309,7 @@ class TelegramSession:
         """
         filename = attachment_upload_name(descriptor)
         upload = BufferedInputFile(data, filename=filename)
-        request_timeout = max(1, int(timeout_seconds))
+        request_timeout = math.ceil(timeout_seconds)
 
         async def wire(
             reply_parameters: ReplyParameters | None, caption_text: str

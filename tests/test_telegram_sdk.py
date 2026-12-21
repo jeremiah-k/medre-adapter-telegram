@@ -2093,6 +2093,20 @@ async def test_fetch_attachment_streams_the_bounded_file(bot):
     ]
 
 
+async def test_fetch_attachment_rounds_a_fractional_budget_up(bot):
+    session = make_session(bot)
+    bot.get_file.return_value = telegram_file()
+
+    async def stream(url=None, timeout=30, chunk_size=65536, raise_for_status=True):
+        yield b"hello"
+
+    bot.session.stream_content = stream
+    await session.fetch_attachment("doc-file-id", max_bytes=32, timeout_seconds=1.9)
+    # request_timeout bounds the whole SDK transfer, so a fractional
+    # budget rounds up rather than truncating the caller's deadline away.
+    bot.get_file.assert_awaited_with("doc-file-id", request_timeout=2)
+
+
 async def test_fetch_attachment_refuses_past_the_byte_cap(bot):
     session = make_session(bot)
     bot.get_file.return_value = telegram_file()
@@ -2190,6 +2204,25 @@ async def test_send_attachment_documents_non_image_media(bot):
     assert call.kwargs["parse_mode"] is None
     assert call.kwargs["reply_parameters"] is None
     assert call.kwargs["request_timeout"] == 60
+
+
+async def test_send_attachment_rounds_a_fractional_budget_up(bot):
+    from medre.core.events.attachments import AttachmentDescriptor
+
+    session = make_session(bot)
+    bot.send_document.return_value = sent_document_message()
+    descriptor = AttachmentDescriptor(
+        kind="file",
+        filename="notes.txt",
+        mime_type="text/plain",
+        size_bytes=11,
+        content_ref="sha256:" + "d" * 64,
+    )
+    await session.send_attachment(
+        CHAT, TOPIC, descriptor, b"hello bytes", "", timeout_seconds=1.9
+    )
+    call = bot.send_document.await_args
+    assert call.kwargs["request_timeout"] == 2
 
 
 async def test_send_attachment_routes_images_to_the_photo_method(bot):
