@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from medre.core.contracts import (
     AdapterContext,
@@ -480,6 +481,25 @@ def attachment_upload_name(descriptor) -> str:
     )
 
 
+async def _release_after_read(
+    read_task: asyncio.Future[Any],
+    permit_cm: contextlib.AbstractAsyncContextManager[None],
+) -> None:
+    """Release one transfer permit only after its stalled read stops.
+
+    The deadline or a cancellation cuts the waiter, not the worker: this
+    reaper keeps the permit held until the actual read finishes, so the
+    concurrency limit still counts the read that is still running and no
+    replacement read can start in its place.
+    """
+    try:
+        await read_task
+    except Exception:  # nosec B110 - the stalled result is discarded
+        pass
+    finally:
+        await permit_cm.__aexit__(None, None, None)
+
+
 def delivery_attachment_seam(ctx: AdapterContext | None) -> AttachmentRuntimeSeam:
     """Resolve the runtime seam one attachment delivery requires, fail closed.
 
@@ -542,6 +562,10 @@ class TelegramAdapter(AdapterContract):
         self._session: TelegramSession | None = None
         self._accepting = False
         self._fetch_attempts: dict[str, int] = {}
+        # Reapers that keep a transfer permit held while a stalled blob
+        # read drains past its deadline. Strong references only: asyncio
+        # keeps weak ones and would drop a running task.
+        self._stalled_transfers: set[asyncio.Task[None]] = set()
 
     async def start(self, ctx: AdapterContext) -> None:
         from .session import TelegramSession, startup_reason
@@ -881,6 +905,12 @@ class TelegramAdapter(AdapterContract):
             pass
         self._fetch_attempts.pop(event.event_id, None)
 
+    def _reap_after_read(self, read_task: asyncio.Future[Any], permit_cm: Any) -> None:
+        """Hand one held permit to a reaper until the actual read stops."""
+        reaper = asyncio.ensure_future(_release_after_read(read_task, permit_cm))
+        reaper.add_done_callback(self._stalled_transfers.discard)
+        self._stalled_transfers.add(reaper)
+
     async def _deliver_attachment(
         self,
         result: RenderingResult,
@@ -914,27 +944,43 @@ class TelegramAdapter(AdapterContract):
         provenance = result.attempt_provenance
         sink = ctx.report_delivery_feedback if ctx is not None else None
         upload_started = False
+        permit_cm = seam.permits.acquire()
+        held = False
         try:
-            async with seam.permits.acquire():
-                async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
-                    stored = await seam.content.load_for_event(
-                        result.event_id,
-                        # delivery_attachment proved the descriptor retained,
-                        # and retained content always carries its ref.
-                        cast("str", descriptor.content_ref),
-                    )
-                    refuse_stored_content_over_budget(seam.policy, stored)
-                    upload_started = True
-                    sent = await session.send_attachment(
-                        chat,
-                        topic,
-                        descriptor,
-                        stored.data,
-                        caption,
-                        reply_message_id,
-                        reply_fallback_text,
-                        timeout_seconds=seam.policy.transfer_timeout_seconds,
-                    )
+            await permit_cm.__aenter__()
+            held = True
+            load_task = asyncio.ensure_future(
+                seam.content.load_for_event(
+                    result.event_id,
+                    # delivery_attachment proved the descriptor retained,
+                    # and retained content always carries its ref.
+                    cast("str", descriptor.content_ref),
+                )
+            )
+            async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
+                try:
+                    stored = await asyncio.shield(load_task)
+                except asyncio.CancelledError:
+                    # The deadline or a shutdown cancellation cut the
+                    # waiter, not the load: the worker keeps draining past
+                    # this wait, so the permit must keep counting the
+                    # stalled transfer — hand it to a reaper that releases
+                    # only once the actual load stops.
+                    held = False
+                    self._reap_after_read(load_task, permit_cm)
+                    raise
+                refuse_stored_content_over_budget(seam.policy, stored)
+                upload_started = True
+                sent = await session.send_attachment(
+                    chat,
+                    topic,
+                    descriptor,
+                    stored.data,
+                    caption,
+                    reply_message_id,
+                    reply_fallback_text,
+                    timeout_seconds=seam.policy.transfer_timeout_seconds,
+                )
         except AttachmentContentUnavailableError as exc:
             raise AdapterPermanentError(
                 f"Telegram attachment content is unavailable ({exc.reason})"
@@ -983,6 +1029,9 @@ class TelegramAdapter(AdapterContract):
                 "Telegram attachment acceptance is unknown after the transfer "
                 "deadline; inspect the chat before replay"
             ) from None
+        finally:
+            if held:
+                await permit_cm.__aexit__(None, None, None)
         if (
             sent.message.chat.id != chat
             or topic_id(sent.message) != topic
