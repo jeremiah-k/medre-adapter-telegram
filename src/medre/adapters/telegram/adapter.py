@@ -40,6 +40,7 @@ from .config import (
     parse_message_id,
     parse_reaction_emoji,
 )
+from .errors import fetch_transient_errors
 from .events import edit_event, file_event, message_event, reaction_event
 from .profile import CAPABILITIES, VERSION
 
@@ -671,11 +672,12 @@ class TelegramAdapter(AdapterContract):
         except AttachmentFetchRefused as exc:
             await self._admit_without_bytes(event, declared, exc.reason, provenance)
             return
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # A transient failure leaves the update pending: the poll loop
-            # never advanced its offset, so it re-fetches and re-admits.
+        except fetch_transient_errors():
+            # A recoverable transport failure leaves the update pending:
+            # the poll loop never advanced its offset, so it re-fetches
+            # and re-admits. Anything outside the transport family is a
+            # code or contract bug and propagates; the bounded budget
+            # covers only the recoverable family.
             attempts = self._fetch_attempts.get(event.event_id, 0) + 1
             if attempts < FETCH_ATTEMPT_BUDGET:
                 # Re-inserting keeps the dict's insertion order as

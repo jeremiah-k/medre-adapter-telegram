@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from itertools import count
 
@@ -223,12 +224,17 @@ class FakeTelegramAdapter(AdapterContract):
                 )
             try:
                 async with seam.permits.acquire():
-                    stored = await seam.content.load_for_event(
-                        result.event_id, descriptor.content_ref
-                    )
+                    async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
+                        stored = await seam.content.load_for_event(
+                            result.event_id, descriptor.content_ref
+                        )
             except AttachmentContentUnavailableError as exc:
                 raise AdapterPermanentError(
                     f"Telegram attachment content is unavailable ({exc.reason})"
+                ) from None
+            except TimeoutError:
+                raise AdapterSendError(
+                    "Telegram attachment transfer exceeded its deadline"
                 ) from None
             filename = descriptor.filename or (
                 "image.jpg" if descriptor.kind == "image" else "attachment"

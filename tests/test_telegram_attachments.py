@@ -15,6 +15,7 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.types import VideoNote
 from medre.core.contracts import (
     AdapterContext,
@@ -393,7 +394,7 @@ async def test_backlog_media_is_admitted_unfetched_as_history_suppressed():
 
 async def test_transient_fetch_failures_retry_then_admit_fetch_exhausted():
     session = SimpleNamespace(
-        fetch_attachment=AsyncMock(side_effect=RuntimeError("network down"))
+        fetch_attachment=AsyncMock(side_effect=OSError("network down"))
     )
     adapter, admit = build_adapter(
         attachments=attachment_seam(),
@@ -405,7 +406,7 @@ async def test_transient_fetch_failures_retry_then_admit_fetch_exhausted():
         message=media_message(document=document(size=None)),
     )
     for _ in range(2):
-        with pytest.raises(RuntimeError):
+        with pytest.raises(OSError):
             await adapter._on_update(update)
     assert admit.await_count == 0
     await adapter._on_update(update)
@@ -469,6 +470,52 @@ async def test_a_full_ledger_evicts_the_oldest_entry_instead_of_resetting():
     assert oldest not in adapter._fetch_attempts
     assert adapter._fetch_attempts[second] == 1
     assert len(adapter._fetch_attempts) == FETCH_ATTEMPT_TRACK_LIMIT
+
+
+async def test_aiogram_network_errors_retry_and_admission_clears_the_ledger():
+    session = SimpleNamespace(
+        fetch_attachment=AsyncMock(
+            side_effect=[
+                TelegramNetworkError(method=None, message="network down"),
+                b"hello",
+            ]
+        )
+    )
+    adapter, admit = build_adapter(
+        attachments=attachment_seam(),
+        session=session,
+    )
+    update = SimpleNamespace(
+        edited_message=None,
+        message_reaction=None,
+        message=media_message(document=document(size=None)),
+    )
+    with pytest.raises(TelegramNetworkError):
+        await adapter._on_update(update)
+    assert adapter._fetch_attempts == {f"telegram:tg:{PLAIN}:61": 1}
+    await adapter._on_update(update)
+    assert adapter._fetch_attempts == {}
+    (event, _), kwargs = admit_calls(admit)[-1]
+    assert kwargs["attachment"].data == b"hello"
+
+
+async def test_non_transport_errors_propagate_outside_the_budget():
+    session = SimpleNamespace(
+        fetch_attachment=AsyncMock(side_effect=RuntimeError("code bug"))
+    )
+    adapter, admit = build_adapter(
+        attachments=attachment_seam(),
+        session=session,
+    )
+    update = SimpleNamespace(
+        edited_message=None,
+        message_reaction=None,
+        message=media_message(document=document(size=None)),
+    )
+    with pytest.raises(RuntimeError):
+        await adapter._on_update(update)
+    admit.assert_not_awaited()
+    assert adapter._fetch_attempts == {}
 
 
 async def test_duplicate_file_message_admission_is_idempotent():
@@ -813,6 +860,26 @@ async def test_fake_delivers_retained_attachments_through_the_seam():
     assert fake.sent_attachments == [(int(PLAIN), None, "file", "notes.txt", 5)]
     assert result.native_message_id == "1"
     assert result.native_channel_id == PLAIN
+
+
+async def test_fake_transfer_deadline_is_transient():
+    async def slow_load(event_id, content_ref):
+        await asyncio.sleep(0.2)
+        raise AssertionError("the deadline must cancel the load")
+
+    policy = AttachmentPolicyState(
+        enabled=True, max_attachment_bytes=TEN_MIB, transfer_timeout_seconds=0.05
+    )
+    seam = AttachmentRuntimeSeam(
+        policy=policy,
+        permits=AttachmentTransferPermits(
+            max_concurrent=1, acquire_timeout_seconds=1.0
+        ),
+        content=SimpleNamespace(load_for_event=slow_load),
+    )
+    fake = build_fake(attachments=seam)
+    with pytest.raises(AdapterSendError):
+        await fake.deliver(render_result())
 
 
 async def test_fake_refuses_unavailable_descriptors_and_foreign_payloads():
