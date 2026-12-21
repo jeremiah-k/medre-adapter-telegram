@@ -102,6 +102,8 @@ def native_attachment(message) -> NativeAttachment | None:
     largest variant names the file_id and the declared dimensions. Voice
     notes are OGG/Opus by Bot API definition and video notes carry no
     MIME field, so their declared MIME types are exact transport facts.
+    A video note is round: the Bot API reports a single diameter,
+    which is both the declared width and the declared height.
     """
     animation = message.animation
     if animation is not None:
@@ -187,7 +189,7 @@ def native_attachment(message) -> NativeAttachment | None:
             None,
             None,
             note.file_size,
-            note.width,
+            note.length,
             note.length,
             note.duration * 1000,
         )

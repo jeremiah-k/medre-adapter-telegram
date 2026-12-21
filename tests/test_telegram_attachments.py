@@ -15,6 +15,7 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.types import VideoNote
 from medre.core.contracts import (
     AdapterContext,
     AdapterPermanentError,
@@ -231,19 +232,34 @@ def test_native_attachment_maps_voice_and_video_note_media():
     assert decoded.filename is None
     assert decoded.duration_ms == 2000
 
-    note = SimpleNamespace(
-        file_id="note-file-id",
-        file_unique_id="unique-note",
-        file_size=8000,
-        duration=4,
-        length=240,
-        width=240,
-    )
+    note = video_note()
     decoded = native_attachment(media_message(video_note=note))
     assert decoded.media_type == "video_note"
     assert decoded.kind == "video"
     assert decoded.mime_type is None
     assert decoded.duration_ms == 4000
+    # A video note is round: the Bot API reports one diameter, which is
+    # both the declared width and the declared height.
+    assert (decoded.width, decoded.height) == (240, 240)
+
+
+def video_note(**overrides):
+    """Build one video-note stand-in; names match aiogram's ``VideoNote``."""
+    fields = {
+        "file_id": "note-file-id",
+        "file_unique_id": "unique-note",
+        "length": 240,
+        "duration": 4,
+        "thumbnail": None,
+        "file_size": 8000,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def test_video_note_stub_carries_the_real_aiogram_field_set():
+    """The stub mirrors the installed model, so a renamed field breaks the pin."""
+    assert set(video_note().__dict__) == set(VideoNote.model_fields)
 
 
 def test_text_only_message_decodes_no_attachment():
