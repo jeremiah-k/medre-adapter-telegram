@@ -882,8 +882,12 @@ async def test_deliver_transfer_deadline_is_transient():
     )
     session = SimpleNamespace(send_attachment=AsyncMock())
     adapter, _ = build_adapter(attachments=seam, session=session)
-    with pytest.raises(AdapterSendError):
+    # AdapterPermanentError subclasses AdapterSendError, so the raised
+    # class alone would accept a terminal misclassification; the load
+    # deadline must stay retryable.
+    with pytest.raises(AdapterSendError) as error:
         await adapter.deliver(render_result())
+    assert error.value.transient is True
     session.send_attachment.assert_not_awaited()
 
 
@@ -1015,8 +1019,9 @@ async def test_fake_transfer_deadline_is_transient():
         content=SimpleNamespace(load_for_event=slow_load),
     )
     fake = build_fake(attachments=seam)
-    with pytest.raises(AdapterSendError):
+    with pytest.raises(AdapterSendError) as error:
         await fake.deliver(render_result())
+    assert error.value.transient is True
 
 
 async def test_fake_refuses_unavailable_descriptors_and_foreign_payloads():
