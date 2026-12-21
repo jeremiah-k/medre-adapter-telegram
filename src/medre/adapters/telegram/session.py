@@ -27,6 +27,7 @@ from aiogram.types import (
 from aiogram.utils.token import TokenValidationError
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
+from .adapter import AttachmentFetchRefused
 from .config import CONFLICT, REPLY_FALLBACK_TEMPLATE
 
 POLL_SECONDS = 20
@@ -36,9 +37,32 @@ START_TIMEOUT = 15
 SEND_TIMEOUT = 8
 MAX_RETRY_DELAY = 60.0
 SUPPORTED_CHATS = {"private", "group", "supergroup"}
+DOWNLOAD_CHUNK_BYTES = 65_536
 # The one definitive Telegram refusal for a reply target that no longer
 # exists; every other Bad Request is unrelated and stays terminal.
 REPLY_TARGET_MISSING = "message to be replied not found"
+# The one definitive Telegram refusal for a file above the Bot API's
+# 20 MB getFile download ceiling.
+FILE_TOO_BIG = "file is too big"
+
+
+def carries_media(message: Message) -> bool:
+    """Whether the message carries a decodable primary media item.
+
+    A message with media has no ``text`` body — media captions ride the
+    ``caption`` field — so the plain-text gate would drop every file
+    message. Unsupported media (stickers, dice, service items) still
+    carries none of these fields and stays out of ingress.
+    """
+    return bool(
+        message.animation
+        or message.photo
+        or message.video
+        or message.audio
+        or message.voice
+        or message.video_note
+        or message.document
+    )
 
 
 def topic_id(message: Message) -> int | None:
@@ -169,7 +193,7 @@ class TelegramSession:
         if (
             message is not None
             and message.chat.type in SUPPORTED_CHATS
-            and message.text
+            and (message.text or message.caption or carries_media(message))
             and message.from_user is not None
             and not message.from_user.is_bot
             and message.from_user.id != self._self_id
@@ -191,6 +215,48 @@ class TelegramSession:
         finally:
             self.healthy = False
             await self.bot.session.close()
+
+    async def fetch_attachment(
+        self,
+        file_id: str,
+        *,
+        max_bytes: int,
+        timeout_seconds: float,
+    ) -> bytes:
+        """Download one bot-received file, bounded to *max_bytes*.
+
+        The Bot API hands out file metadata through ``getFile`` (with its
+        20 MB server-side download ceiling) and the bytes through a
+        short-lived ``file_path`` URL. Telegram supplies no content
+        checksum, so the decode verifies by streaming that URL in bounded
+        chunks — an accumulation past the cap refuses before the bytes
+        can be returned or hashed, and the caller's digest over the
+        verified bytes completes the verification route. A refused fetch
+        raises :class:`AttachmentFetchRefused` with the canonical
+        unavailable reason; transport-level failures propagate so the
+        poll loop's own backoff owns the retry.
+        """
+        budget = max(1, int(timeout_seconds))
+        try:
+            file = await self.bot.get_file(file_id, request_timeout=budget)
+            if file.file_path is None:
+                raise AttachmentFetchRefused("malformed_source")
+            url = self.bot.session.api.file_url(self.bot.token, file.file_path)
+            buffer = bytearray()
+            async for chunk in self.bot.session.stream_content(
+                url=url,
+                timeout=budget,
+                chunk_size=DOWNLOAD_CHUNK_BYTES,
+                raise_for_status=True,
+            ):
+                buffer.extend(chunk)
+                if len(buffer) > max_bytes:
+                    raise AttachmentFetchRefused("oversized")
+            return bytes(buffer)
+        except TelegramBadRequest as exc:
+            if FILE_TOO_BIG in str(exc).lower():
+                raise AttachmentFetchRefused("oversized") from None
+            raise AttachmentFetchRefused("content_missing") from None
 
     async def send(
         self,

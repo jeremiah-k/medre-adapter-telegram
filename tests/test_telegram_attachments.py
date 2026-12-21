@@ -7,9 +7,449 @@ them bounded and hashing them; core computes the authoritative content
 identity from the same bytes.
 """
 
+import asyncio
+import logging
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256 as sha256_hex
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from medre.core.contracts import AdapterContext, DuplicateEventError
+from medre.core.events import EventKind
+from medre.core.ingress import (
+    AttachmentPolicyState,
+    AttachmentRuntimeSeam,
+    AttachmentTransferPermits,
+    InboundAttachmentContent,
+)
+
+from medre.adapters.telegram.adapter import (
+    AttachmentFetchRefused,
+    TelegramAdapter,
+    native_attachment,
+)
+from medre.adapters.telegram.config import SAMPLE_CHANNEL, TelegramConfig
 from medre.adapters.telegram.profile import CAPABILITIES
+
+PLAIN = SAMPLE_CHANNEL
+START = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+TEN_MIB = 10_485_760
 
 
 def test_capabilities_declare_native_attachment_carry():
     """Telegram bots fetch bot-received files and carry retained bytes."""
     assert CAPABILITIES.attachments is True
+
+
+# ---------------------------------------------------------------------------
+# Duck-typed Bot API message stand-ins (attribute names match aiogram types;
+# the SDK suite pins the wire shapes against the real models).
+# ---------------------------------------------------------------------------
+
+
+def sender(sender_id=13):
+    return SimpleNamespace(id=sender_id, is_bot=False, full_name="Example sender")
+
+
+def media_size(width=90, height=90, file_id="photo-small", file_size=None):
+    return SimpleNamespace(
+        file_id=file_id,
+        file_unique_id=f"unique-{file_id}",
+        width=width,
+        height=height,
+        file_size=file_size,
+    )
+
+
+def media_message(
+    message_id=61,
+    *,
+    chat_id=PLAIN,
+    date=START,
+    text=None,
+    caption=None,
+    media_group_id=None,
+    **media,
+):
+    fields = {
+        name: None
+        for name in (
+            "document",
+            "photo",
+            "video",
+            "animation",
+            "audio",
+            "voice",
+            "video_note",
+            "reply_to_message",
+            "external_reply",
+            "edit_date",
+        )
+    }
+    fields.update(media)
+    return SimpleNamespace(
+        message_id=message_id,
+        chat=SimpleNamespace(id=chat_id),
+        date=date,
+        from_user=sender(),
+        text=text,
+        caption=caption,
+        media_group_id=media_group_id,
+        is_topic_message=False,
+        message_thread_id=None,
+        **fields,
+    )
+
+
+def document(file_id="doc-file-id", filename="notes.txt", mime="text/plain", size=5):
+    return SimpleNamespace(
+        file_id=file_id,
+        file_unique_id=f"unique-{file_id}",
+        file_name=filename,
+        mime_type=mime,
+        file_size=size,
+    )
+
+
+def attachment_seam(*, enabled=True, max_attachment_bytes=TEN_MIB, content=None):
+    return AttachmentRuntimeSeam(
+        policy=AttachmentPolicyState(
+            enabled=enabled,
+            max_attachment_bytes=max_attachment_bytes,
+            transfer_timeout_seconds=60.0,
+        ),
+        permits=AttachmentTransferPermits(
+            max_concurrent=1, acquire_timeout_seconds=1.0
+        ),
+        content=content if content is not None else AsyncMock(),
+    )
+
+
+def build_adapter(*, attachments=None, session=None, admit=None, clock=None):
+    adapter = TelegramAdapter(TelegramConfig("tg", (PLAIN,)))
+    admit = admit if admit is not None else AsyncMock()
+    adapter.ctx = AdapterContext(
+        adapter_id=adapter.adapter_id,
+        publish_inbound=AsyncMock(),
+        logger=logging.getLogger(__name__),
+        clock=clock if clock is not None else (lambda: START),
+        shutdown_event=asyncio.Event(),
+        admit_inbound=admit,
+        attachments=attachments,
+    )
+    adapter._mark_started(adapter.ctx)
+    adapter._accepting = True
+    adapter._session = session
+    return adapter, admit
+
+
+def admit_calls(admit):
+    return [(call.args, call.kwargs) for call in admit.await_args_list]
+
+
+# ---------------------------------------------------------------------------
+# Native media decode
+# ---------------------------------------------------------------------------
+
+
+def test_native_attachment_maps_document_to_the_file_kind():
+    media = document(size=320)
+    decoded = native_attachment(media_message(document=media))
+    assert decoded.file_id == "doc-file-id"
+    assert decoded.file_unique_id == "unique-doc-file-id"
+    assert decoded.media_type == "document"
+    assert decoded.kind == "file"
+    assert decoded.filename == "notes.txt"
+    assert decoded.mime_type == "text/plain"
+    assert decoded.size_bytes == 320
+
+
+def test_native_attachment_prefers_the_animation_over_its_document_twin():
+    twin = document(file_id="doc-twin", mime="video/mp4")
+    animation = SimpleNamespace(
+        file_id="anim-file-id",
+        file_unique_id="unique-anim",
+        file_name="clip.gif",
+        mime_type="video/mp4",
+        file_size=4321,
+        width=320,
+        height=240,
+        duration=3,
+    )
+    decoded = native_attachment(media_message(document=twin, animation=animation))
+    assert decoded.file_id == "anim-file-id"
+    assert decoded.media_type == "animation"
+    assert decoded.kind == "video"
+    assert decoded.duration_ms == 3000
+
+
+def test_native_attachment_selects_the_largest_photo_size():
+    sizes = [
+        media_size(90, 90, "photo-small", file_size=900),
+        media_size(1280, 720, "photo-large", file_size=12345),
+    ]
+    decoded = native_attachment(media_message(photo=sizes))
+    assert decoded.file_id == "photo-large"
+    assert decoded.media_type == "photo"
+    assert decoded.kind == "image"
+    assert decoded.filename is None
+    assert decoded.mime_type == "image/jpeg"
+    assert decoded.size_bytes == 12345
+    assert (decoded.width, decoded.height) == (1280, 720)
+
+
+def test_native_attachment_maps_voice_and_video_note_media():
+    voice = SimpleNamespace(
+        file_id="voice-file-id",
+        file_unique_id="unique-voice",
+        file_size=7000,
+        duration=2,
+    )
+    decoded = native_attachment(media_message(voice=voice))
+    assert decoded.media_type == "voice"
+    assert decoded.kind == "audio"
+    assert decoded.mime_type == "audio/ogg"
+    assert decoded.filename is None
+    assert decoded.duration_ms == 2000
+
+    note = SimpleNamespace(
+        file_id="note-file-id",
+        file_unique_id="unique-note",
+        file_size=8000,
+        duration=4,
+        length=240,
+        width=240,
+    )
+    decoded = native_attachment(media_message(video_note=note))
+    assert decoded.media_type == "video_note"
+    assert decoded.kind == "video"
+    assert decoded.mime_type is None
+    assert decoded.duration_ms == 4000
+
+
+def test_text_only_message_decodes_no_attachment():
+    assert native_attachment(media_message(text="hi")) is None
+
+
+# ---------------------------------------------------------------------------
+# Ingress with budgets
+# ---------------------------------------------------------------------------
+
+
+async def test_document_message_admits_verified_bytes():
+    session = SimpleNamespace(fetch_attachment=AsyncMock(return_value=b"hello"))
+    adapter, admit = build_adapter(
+        attachments=attachment_seam(),
+        session=session,
+    )
+    await adapter._on_update(
+        SimpleNamespace(
+            edited_message=None,
+            message_reaction=None,
+            message=media_message(document=document()),
+        )
+    )
+    session.fetch_attachment.assert_awaited_once_with(
+        "doc-file-id", max_bytes=TEN_MIB, timeout_seconds=60.0
+    )
+    (event, provenance), kwargs = admit_calls(admit)[0]
+    assert provenance == "live"
+    assert kwargs == {
+        "attachment": InboundAttachmentContent(data=b"hello", declared_size=5)
+    }
+    assert event.event_kind == EventKind.MESSAGE_FILE
+    assert event.source_channel_id == PLAIN
+    assert event.source_native_ref.native_message_id == "61"
+    assert event.payload["text"] == ""
+    assert event.payload["attachment"] == {
+        "kind": "file",
+        "filename": "notes.txt",
+        "mime_type": "text/plain",
+        "size_bytes": 5,
+    }
+    native = event.metadata.native.data["telegram"]
+    assert native["media_type"] == "document"
+    assert native["file_unique_id"] == "unique-doc-file-id"
+    assert native["sha256"] == sha256_hex(b"hello").hexdigest()
+
+
+async def test_policy_disabled_admits_the_descriptor_without_fetching():
+    session = SimpleNamespace(fetch_attachment=AsyncMock(return_value=b"hello"))
+    for attachments in (attachment_seam(enabled=False), None):
+        adapter, admit = build_adapter(attachments=attachments, session=session)
+        await adapter._on_update(
+            SimpleNamespace(
+                edited_message=None,
+                message_reaction=None,
+                message=media_message(document=document()),
+            )
+        )
+        session.fetch_attachment.assert_not_awaited()
+        (event, provenance), kwargs = admit_calls(admit)[-1]
+        assert provenance == "live"
+        assert kwargs == {"attachment": None}
+        assert event.payload["attachment"] == {
+            "kind": "file",
+            "filename": "notes.txt",
+            "mime_type": "text/plain",
+            "size_bytes": 5,
+            "unavailable_reason": "policy_disabled",
+        }
+
+
+async def test_declared_oversize_refuses_before_any_download():
+    session = SimpleNamespace(fetch_attachment=AsyncMock(return_value=b"hello"))
+    adapter, admit = build_adapter(
+        attachments=attachment_seam(max_attachment_bytes=4),
+        session=session,
+    )
+    await adapter._on_update(
+        SimpleNamespace(
+            edited_message=None,
+            message_reaction=None,
+            message=media_message(document=document(size=5)),
+        )
+    )
+    session.fetch_attachment.assert_not_awaited()
+    (event, _), kwargs = admit_calls(admit)[-1]
+    assert kwargs == {"attachment": None}
+    assert event.payload["attachment"]["unavailable_reason"] == "oversized"
+
+
+async def test_stream_oversize_refusal_admits_the_oversized_descriptor():
+    session = SimpleNamespace(
+        fetch_attachment=AsyncMock(side_effect=AttachmentFetchRefused("oversized"))
+    )
+    adapter, admit = build_adapter(
+        attachments=attachment_seam(),
+        session=session,
+    )
+    await adapter._on_update(
+        SimpleNamespace(
+            edited_message=None,
+            message_reaction=None,
+            # No wire-declared size: the bound fires mid-stream.
+            message=media_message(document=document(size=None)),
+        )
+    )
+    session.fetch_attachment.assert_awaited_once()
+    (event, _), kwargs = admit_calls(admit)[-1]
+    assert kwargs == {"attachment": None}
+    assert event.payload["attachment"]["unavailable_reason"] == "oversized"
+
+
+async def test_backlog_media_is_admitted_unfetched_as_history_suppressed():
+    session = SimpleNamespace(fetch_attachment=AsyncMock(return_value=b"hello"))
+    adapter, admit = build_adapter(
+        attachments=attachment_seam(),
+        session=session,
+    )
+    stale = media_message(date=START - timedelta(seconds=5), document=document())
+    await adapter._on_update(
+        SimpleNamespace(edited_message=None, message_reaction=None, message=stale)
+    )
+    session.fetch_attachment.assert_not_awaited()
+    (event, provenance), kwargs = admit_calls(admit)[-1]
+    assert provenance == "recovered"
+    assert kwargs == {"attachment": None}
+    assert event.payload["attachment"]["unavailable_reason"] == "history_suppressed"
+
+
+async def test_transient_fetch_failures_retry_then_admit_fetch_exhausted():
+    session = SimpleNamespace(
+        fetch_attachment=AsyncMock(side_effect=RuntimeError("network down"))
+    )
+    adapter, admit = build_adapter(
+        attachments=attachment_seam(),
+        session=session,
+    )
+    update = SimpleNamespace(
+        edited_message=None,
+        message_reaction=None,
+        message=media_message(document=document(size=None)),
+    )
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            await adapter._on_update(update)
+    assert admit.await_count == 0
+    await adapter._on_update(update)
+    (event, _), kwargs = admit_calls(admit)[-1]
+    assert kwargs == {"attachment": None}
+    assert event.payload["attachment"]["unavailable_reason"] == "fetch_exhausted"
+
+
+async def test_duplicate_file_message_admission_is_idempotent():
+    session = SimpleNamespace(fetch_attachment=AsyncMock(return_value=b"hello"))
+    adapter, _ = build_adapter(
+        attachments=attachment_seam(),
+        session=session,
+        admit=AsyncMock(side_effect=DuplicateEventError("telegram:tg:-100:61")),
+    )
+    await adapter._on_update(
+        SimpleNamespace(
+            edited_message=None,
+            message_reaction=None,
+            message=media_message(document=document()),
+        )
+    )
+
+
+async def test_caption_bodies_and_media_group_facts_ride_the_event():
+    session = SimpleNamespace(fetch_attachment=AsyncMock(return_value=b"hello"))
+    adapter, admit = build_adapter(
+        attachments=attachment_seam(),
+        session=session,
+    )
+    await adapter._on_update(
+        SimpleNamespace(
+            edited_message=None,
+            message_reaction=None,
+            message=media_message(
+                message_id=62,
+                caption="Look at this",
+                media_group_id="album-1",
+                photo=[
+                    media_size(90, 90, "photo-small", file_size=900),
+                    media_size(1280, 720, "photo-large", file_size=12345),
+                ],
+            ),
+        )
+    )
+    (event, _), kwargs = admit_calls(admit)[-1]
+    assert event.event_id == f"telegram:tg:{PLAIN}:62"
+    assert event.payload["text"] == "Look at this"
+    assert event.payload["attachment"]["kind"] == "image"
+    assert event.payload["attachment"]["size_bytes"] == 12345
+    assert event.metadata.native.data["telegram"]["media_group_id"] == "album-1"
+    attachment = kwargs["attachment"]
+    assert attachment.data == b"hello"
+    assert attachment.declared_size == 12345
+
+
+async def test_album_members_admit_one_event_each():
+    session = SimpleNamespace(fetch_attachment=AsyncMock(side_effect=[b"one", b"two"]))
+    adapter, admit = build_adapter(
+        attachments=attachment_seam(),
+        session=session,
+    )
+    for message_id in (63, 64):
+        await adapter._on_update(
+            SimpleNamespace(
+                edited_message=None,
+                message_reaction=None,
+                message=media_message(
+                    message_id=message_id,
+                    media_group_id="album-1",
+                    document=document(file_id=f"doc-{message_id}", filename="a.txt"),
+                ),
+            )
+        )
+    assert admit.await_count == 2
+    ((first_event, _), first_kwargs), ((second_event, _), second_kwargs) = admit_calls(
+        admit
+    )
+    assert first_event.event_id == f"telegram:tg:{PLAIN}:63"
+    assert second_event.event_id == f"telegram:tg:{PLAIN}:64"
+    assert first_kwargs["attachment"].data == b"one"
+    assert second_kwargs["attachment"].data == b"two"

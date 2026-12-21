@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from hashlib import sha256
+from typing import TYPE_CHECKING, NamedTuple
 
 from medre.core.contracts import (
     AdapterContext,
@@ -18,7 +19,14 @@ from medre.core.contracts import (
     DuplicateEventError,
 )
 from medre.core.contracts.delivery import DeferredHandoffFailed
+from medre.core.events import EventMetadata, NativeMetadata
+from medre.core.events.attachments import (
+    AttachmentDescriptor,
+    AttachmentDescriptorError,
+)
 from medre.core.events.canonical import NativeRef
+from medre.core.ingress.types import InboundAttachmentContent
+from msgspec.structs import replace as replace_event
 
 from .config import (
     REPLY_FALLBACK_TEMPLATE,
@@ -27,15 +35,167 @@ from .config import (
     parse_message_id,
     parse_reaction_emoji,
 )
-from .events import edit_event, message_event, reaction_event
+from .events import edit_event, file_event, message_event, reaction_event
 from .profile import CAPABILITIES, VERSION
 
 _REPLY_PAYLOAD_KEYS = frozenset({"text", "reply_native_ref", "reply_fallback_text"})
+_ATTACHMENT_PAYLOAD_KEYS = _REPLY_PAYLOAD_KEYS | frozenset({"attachment"})
 _REACTION_PAYLOAD_KEYS = frozenset({"reaction_native_ref", "reaction_emoji"})
 # One typing chat action holds the composing indicator for about five
 # seconds and Telegram exposes no explicit stop, so the action fires only
 # while the lease bound covers the indicator's own lifetime.
 TYPING_ACTION_SECONDS = 5.0
+
+# One update admission may retry a transiently failed attachment fetch
+# through the poll loop's redelivery; past this budget the event admits
+# with the honest ``fetch_exhausted`` descriptor instead of wedging the
+# poll on a file that never returns.
+FETCH_ATTEMPT_BUDGET = 3
+FETCH_ATTEMPT_TRACK_LIMIT = 256
+
+
+class AttachmentFetchRefused(RuntimeError):
+    """The Bot API refused a bounded attachment fetch with a stable reason.
+
+    ``reason`` is one of the canonical attachment unavailable codes:
+    ``oversized`` (including the Bot API's own 20 MB getFile ceiling),
+    ``content_missing`` (the source file is gone or unaddressable), or
+    ``malformed_source`` (no downloadable path came back).
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Telegram attachment fetch refused: {reason}")
+        self.reason = reason
+
+
+class NativeAttachment(NamedTuple):
+    """The one primary media item a Bot API message carries, decoded."""
+
+    file_id: str
+    file_unique_id: str
+    media_type: str
+    kind: str
+    filename: str | None
+    mime_type: str | None
+    size_bytes: int | None
+    width: int | None
+    height: int | None
+    duration_ms: int | None
+
+
+def native_attachment(message) -> NativeAttachment | None:
+    """Decode the one primary media item a Bot API message carries.
+
+    A message carries at most one media item, and an animation is
+    additionally exposed as a document, so the animation field wins over
+    the document twin. Photos arrive as ascending size variants; the
+    largest variant names the file_id and the declared dimensions. Voice
+    notes are OGG/Opus by Bot API definition and video notes carry no
+    MIME field, so their declared MIME types are exact transport facts.
+    """
+    animation = message.animation
+    if animation is not None:
+        return NativeAttachment(
+            animation.file_id,
+            animation.file_unique_id,
+            "animation",
+            "video",
+            animation.file_name,
+            animation.mime_type,
+            animation.file_size,
+            animation.width,
+            animation.height,
+            animation.duration * 1000,
+        )
+    photo = message.photo
+    if photo:
+        size = max(
+            photo,
+            key=lambda variant: (variant.width or 0) * (variant.height or 0),
+        )
+        return NativeAttachment(
+            size.file_id,
+            size.file_unique_id,
+            "photo",
+            "image",
+            None,
+            "image/jpeg",
+            size.file_size,
+            size.width,
+            size.height,
+            None,
+        )
+    video = message.video
+    if video is not None:
+        return NativeAttachment(
+            video.file_id,
+            video.file_unique_id,
+            "video",
+            "video",
+            video.file_name,
+            video.mime_type,
+            video.file_size,
+            video.width,
+            video.height,
+            video.duration * 1000,
+        )
+    audio = message.audio
+    if audio is not None:
+        return NativeAttachment(
+            audio.file_id,
+            audio.file_unique_id,
+            "audio",
+            "audio",
+            audio.file_name,
+            audio.mime_type,
+            audio.file_size,
+            None,
+            None,
+            audio.duration * 1000,
+        )
+    voice = message.voice
+    if voice is not None:
+        return NativeAttachment(
+            voice.file_id,
+            voice.file_unique_id,
+            "voice",
+            "audio",
+            None,
+            "audio/ogg",
+            voice.file_size,
+            None,
+            None,
+            voice.duration * 1000,
+        )
+    note = message.video_note
+    if note is not None:
+        return NativeAttachment(
+            note.file_id,
+            note.file_unique_id,
+            "video_note",
+            "video",
+            None,
+            None,
+            note.file_size,
+            note.width,
+            note.length,
+            note.duration * 1000,
+        )
+    document = message.document
+    if document is not None:
+        return NativeAttachment(
+            document.file_id,
+            document.file_unique_id,
+            "document",
+            "file",
+            document.file_name,
+            document.mime_type,
+            document.file_size,
+            None,
+            None,
+            None,
+        )
+    return None
 
 
 def native_reaction(payload: Mapping[str, object]) -> tuple[int, str] | None:
@@ -170,7 +330,7 @@ def delivery_reply_fallback(
 
 
 if TYPE_CHECKING:
-    from aiogram.types import Message, MessageReactionUpdated, Update
+    from aiogram.types import Message, MessageReactionUpdated, Update, User
     from medre.core.contracts.typing import TypingUpdate
     from medre.core.rendering.renderer import RenderingResult
 
@@ -190,6 +350,7 @@ class TelegramAdapter(AdapterContract):
         self.ctx: AdapterContext | None = None
         self._session: TelegramSession | None = None
         self._accepting = False
+        self._fetch_attempts: dict[str, int] = {}
 
     async def start(self, ctx: AdapterContext) -> None:
         from .session import TelegramSession, startup_reason
@@ -319,32 +480,18 @@ class TelegramAdapter(AdapterContract):
             except DuplicateEventError:
                 pass
 
-    async def _admit_message(self, message: Message) -> None:
-        from .session import topic_id
-
-        topic = topic_id(message)
-        chat = str(message.chat.id)
-        thread = str(topic) if topic is not None else None
-        address = chat if thread is None else f"{chat}/{thread}"
-        sender = message.from_user
-        if (
-            address not in self._config.chat_allowlist
-            or sender is None
-            or not message.text
-        ):
-            return
-        reply: NativeRef | None = None
+    def _reply_target(self, message: Message, chat: str) -> NativeRef | None:
         external = message.external_reply
         if message.reply_to_message is not None:
             # Message IDs are chat-scoped and forum topics share that ID
             # space, so chat plus message ID names the target: same-topic
             # replies and the implicit topic-root link carry no thread.
-            reply = NativeRef(
+            return NativeRef(
                 self.adapter_id,
                 chat,
                 str(message.reply_to_message.message_id),
             )
-        elif (
+        if (
             external is not None
             and external.chat is not None
             and external.message_id is not None
@@ -353,11 +500,32 @@ class TelegramAdapter(AdapterContract):
             # A reply to a message in another forum topic arrives as
             # external_reply, which names its target through its own chat
             # and message ID and carries no topic identity.
-            reply = NativeRef(
+            return NativeRef(
                 self.adapter_id,
                 str(external.chat.id),
                 str(external.message_id),
             )
+        return None
+
+    async def _admit_message(self, message: Message) -> None:
+        from .session import topic_id
+
+        topic = topic_id(message)
+        chat = str(message.chat.id)
+        thread = str(topic) if topic is not None else None
+        address = chat if thread is None else f"{chat}/{thread}"
+        sender = message.from_user
+        if address not in self._config.chat_allowlist or sender is None:
+            return
+        reply = self._reply_target(message, chat)
+        attachment = native_attachment(message)
+        if attachment is not None:
+            await self._admit_file_message(
+                message, chat, thread, sender, attachment, reply
+            )
+            return
+        if not message.text:
+            return
         event = message_event(
             self.adapter_id,
             chat_id=chat,
@@ -372,6 +540,129 @@ class TelegramAdapter(AdapterContract):
         provenance = "recovered" if self._is_stale_event(event) else "live"
         try:
             await self.admit_inbound(event, provenance)
+        except DuplicateEventError:
+            pass
+
+    async def _admit_file_message(
+        self,
+        message: Message,
+        chat: str,
+        thread: str | None,
+        sender: User,
+        attachment: NativeAttachment,
+        reply: NativeRef | None,
+    ) -> None:
+        """Decode one media message into a ``message.file`` event.
+
+        Bytes are fetched only while the runtime attachment policy is
+        enabled, within one transfer permit, and under the policy
+        snapshot: a known-oversize declaration refuses before any
+        download and the bounded stream refuses mid-download, including
+        through the Bot API's own 20 MB getFile ceiling. Backlog media
+        keeps its bytes unacquired, and every refusal admits the honest
+        unavailable descriptor — content is never fabricated.
+        """
+        declared = AttachmentDescriptor(
+            kind=attachment.kind,
+            filename=attachment.filename,
+            mime_type=attachment.mime_type,
+            size_bytes=attachment.size_bytes,
+            width=attachment.width,
+            height=attachment.height,
+            duration_ms=attachment.duration_ms,
+        )
+        event = file_event(
+            self.adapter_id,
+            chat_id=chat,
+            thread_id=thread,
+            message_id=str(message.message_id),
+            caption=message.caption or "",
+            timestamp=message.date,
+            author_id=str(sender.id),
+            author_name=sender.full_name,
+            descriptor_payload=declared.to_declared_payload(),
+            media_type=attachment.media_type,
+            file_unique_id=attachment.file_unique_id,
+            media_group_id=message.media_group_id,
+            reply=reply,
+        )
+        provenance = "recovered" if self._is_stale_event(event) else "live"
+        if provenance == "recovered":
+            await self._admit_without_bytes(
+                event, declared, "history_suppressed", provenance
+            )
+            return
+        seam = self.ctx.attachments if self.ctx is not None else None
+        if seam is None or not seam.policy.enabled:
+            await self._admit_without_bytes(
+                event, declared, "policy_disabled", provenance
+            )
+            return
+        if (
+            declared.size_bytes is not None
+            and declared.size_bytes > seam.policy.max_attachment_bytes
+        ):
+            await self._admit_without_bytes(event, declared, "oversized", provenance)
+            return
+        try:
+            async with seam.permits.acquire():
+                async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
+                    data = await self._session.fetch_attachment(
+                        attachment.file_id,
+                        max_bytes=seam.policy.max_attachment_bytes,
+                        timeout_seconds=seam.policy.transfer_timeout_seconds,
+                    )
+        except AttachmentFetchRefused as exc:
+            await self._admit_without_bytes(event, declared, exc.reason, provenance)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A transient failure leaves the update pending: the poll loop
+            # never advanced its offset, so it re-fetches and re-admits.
+            attempts = self._fetch_attempts.get(event.event_id, 0) + 1
+            if attempts < FETCH_ATTEMPT_BUDGET:
+                if len(self._fetch_attempts) >= FETCH_ATTEMPT_TRACK_LIMIT:
+                    self._fetch_attempts.clear()
+                self._fetch_attempts[event.event_id] = attempts
+                raise
+            self._fetch_attempts.pop(event.event_id, None)
+            await self._admit_without_bytes(
+                event, declared, "fetch_exhausted", provenance
+            )
+            return
+        # The decode verifies its bytes by downloading them bounded and
+        # hashing them; core computes the authoritative content identity
+        # from the same bytes it admits atomically.
+        native = dict(event.metadata.native.data["telegram"])
+        native["sha256"] = sha256(data).hexdigest()
+        event = replace_event(
+            event,
+            metadata=EventMetadata(native=NativeMetadata(data={"telegram": native})),
+        )
+        try:
+            await self.admit_inbound(
+                event,
+                provenance,
+                attachment=InboundAttachmentContent(
+                    data=data, declared_size=declared.size_bytes
+                ),
+            )
+        except DuplicateEventError:
+            pass
+
+    async def _admit_without_bytes(
+        self,
+        event,
+        declared: AttachmentDescriptor,
+        reason: str,
+        provenance: str,
+    ) -> None:
+        """Admit the event with the honest unavailable descriptor."""
+        payload = dict(event.payload)
+        payload["attachment"] = declared.with_unavailable(reason).to_payload()
+        try:
+            await self.admit_inbound(replace_event(event, payload=payload), provenance)
         except DuplicateEventError:
             pass
 
