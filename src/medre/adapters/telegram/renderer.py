@@ -20,7 +20,10 @@ Discord, ``MC`` MeshCore, ``MT`` Meshtastic, ``LX`` LXMF, ``XM`` XMPP,
 ``SC`` SimpleX, ``CM`` Chatmail). Same-transport sources and sources
 with no projected platform render the untagged ``{sender}: ``. An
 explicitly empty ``relay_prefix`` disables attribution entirely; any
-other string is a strict custom template.
+other string is a strict custom template. Retained attachments carry
+the prefix on the media caption, so even a captionless file stays
+attributed; an unavailable descriptor renders the readable
+description as text and takes the prefix the same way.
 
 Telegram bounds one message to 4096 characters, and the adapter's
 delivery gate refuses longer bodies. The renderer therefore truncates
@@ -302,7 +305,13 @@ class TelegramRenderer:
 
         prefix_template = adapter_config.relay_prefix
         has_body = bool(text)
-        apply_prefix = prefix_template != "" and bool(text.strip())
+        # A retained attachment is content even without a caption: the
+        # media call still delivers it, so the attribution prefix rides
+        # the caption and the source sender stays identifiable. An
+        # explicitly empty relay_prefix remains the opt-out.
+        apply_prefix = prefix_template != "" and (
+            bool(text.strip()) or attachment_state == "retained"
+        )
         resolved_prefix_template = ""
         rendered_prefix = ""
         prefix_formatting_error: str | None = None

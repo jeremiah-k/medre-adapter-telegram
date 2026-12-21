@@ -1336,6 +1336,36 @@ async def test_retained_file_renders_the_attachment_payload(renderer):
     assert result.metadata["attachment_state"] == "retained"
 
 
+async def test_retained_captionless_file_still_carries_the_prefix(renderer):
+    event = file_event({"text": "", "attachment": retained_descriptor_payload()})
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    # A retained file is content even without a caption, so the sender
+    # attribution rides the media caption instead of being skipped.
+    assert result.payload["attachment"] == retained_descriptor_payload()
+    assert result.payload["text"] == "[MA] River: "
+    assert result.metadata["relay_prefix_rendered"] == "[MA] River: "
+    assert result.metadata["attachment_state"] == "retained"
+
+
+async def test_empty_prefix_leaves_a_captionless_retained_file_untouched(renderer):
+    renderer._configs[TARGET] = replace(renderer._configs[TARGET], relay_prefix="")
+    event = file_event({"text": "", "attachment": retained_descriptor_payload()})
+    result = await render(
+        renderer,
+        event,
+        max_text_chars=TELEGRAM_TEXT_CHARS,
+    )
+    # An explicitly empty relay_prefix is the attribution opt-out, also
+    # for a captionless retained file.
+    assert result.payload["attachment"] == retained_descriptor_payload()
+    assert result.payload["text"] == ""
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
 async def test_unavailable_file_renders_the_readable_description(renderer):
     event = file_event(
         {
