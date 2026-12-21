@@ -759,6 +759,7 @@ class TelegramAdapter(AdapterContract):
                         stored.data,
                         caption,
                         reply_message_id,
+                        timeout_seconds=seam.policy.transfer_timeout_seconds,
                     )
         except AttachmentContentUnavailableError as exc:
             raise AdapterPermanentError(

@@ -11,7 +11,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256 as sha256_hex
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -48,6 +48,7 @@ from medre.adapters.telegram.config import (
 )
 from medre.adapters.telegram.fake import FakeTelegramAdapter
 from medre.adapters.telegram.profile import CAPABILITIES
+from medre.adapters.telegram.session import TelegramSession
 
 PLAIN = SAMPLE_CHANNEL
 START = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
@@ -505,15 +506,20 @@ def render_result(event_id="evt-1", payload=None, *, channel=PLAIN):
     )
 
 
-def sent_message(message_id=77, chat_id=None):
+def wire_message(message_id=77, chat_id=None):
+    """One Bot API message stand-in, as the send methods return it."""
     chat = PLAIN if chat_id is None else chat_id
     return SimpleNamespace(
-        message=SimpleNamespace(
-            chat=SimpleNamespace(id=int(chat)),
-            is_topic_message=False,
-            message_thread_id=None,
-            message_id=message_id,
-        ),
+        chat=SimpleNamespace(id=int(chat)),
+        is_topic_message=False,
+        message_thread_id=None,
+        message_id=message_id,
+    )
+
+
+def sent_message(message_id=77, chat_id=None):
+    return SimpleNamespace(
+        message=wire_message(message_id, chat_id),
         reply_degraded=False,
     )
 
@@ -603,6 +609,35 @@ async def test_deliver_sends_retained_bytes_through_the_seam():
     assert descriptor_arg.content_ref == "sha256:" + "a" * 64
     assert session.send_attachment.await_args.args[3] == b"bytes"
     assert session.send_attachment.await_args.args[4] == ""
+    assert session.send_attachment.await_args.kwargs == {"timeout_seconds": 60.0}
+    assert result.native_message_id == "77"
+    assert result.confirmation_level == "remote_service"
+
+
+def real_signature_session():
+    """Bind the real send_attachment to a recording bot stand-in.
+
+    An AsyncMock binds any call shape, so a caller that omits the
+    required keyword-only ``timeout_seconds`` would pass silently; the
+    real binding raises TypeError the moment the caller and the session
+    signature diverge.
+    """
+    bot = SimpleNamespace(
+        send_document=AsyncMock(return_value=wire_message()),
+        send_photo=AsyncMock(return_value=wire_message()),
+    )
+    session = SimpleNamespace(bot=bot)
+    session._reply_parameters = MethodType(TelegramSession._reply_parameters, session)
+    session.send_attachment = MethodType(TelegramSession.send_attachment, session)
+    return session
+
+
+async def test_deliver_sends_through_the_real_session_signature():
+    session = real_signature_session()
+    adapter, _ = build_adapter(attachments=content_seam(), session=session)
+    result = await adapter.deliver(render_result())
+    session.bot.send_document.assert_awaited_once()
+    assert session.bot.send_document.await_args.kwargs["request_timeout"] == 60
     assert result.native_message_id == "77"
     assert result.confirmation_level == "remote_service"
 
