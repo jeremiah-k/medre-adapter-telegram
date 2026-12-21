@@ -384,15 +384,7 @@ class TelegramSession:
         forum-topic API treats the flag as always false, so topics and
         ordinary chats take the same path.
         """
-        reply_parameters = (
-            ReplyParameters(
-                chat_id=chat,
-                message_id=reply_message_id,
-                allow_sending_without_reply=False if topic is None else None,
-            )
-            if reply_message_id is not None
-            else None
-        )
+        reply_parameters = self._reply_parameters(chat, reply_message_id, topic)
         reply_degraded = False
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
