@@ -335,9 +335,10 @@ def delivery_attachment(
     The real adapter and the fake share this gate: the payload is exactly
     the caption, the retained attachment descriptor, and the optional
     reply pair; the descriptor must be strictly valid and reference
-    retained content, and the caption fits the Bot API's 1024-character
-    caption bound. Anything else is a permanent payload error, never a
-    silent degradation.
+    retained content, the caption fits the Bot API's 1024-character
+    caption bound, and the caption composed with the reply fallback for
+    the missing-target re-send fits the same bound. Anything else is a
+    permanent payload error, never a silent degradation.
     """
     payload = result.payload
     raw = payload.get("attachment")
@@ -362,6 +363,17 @@ def delivery_attachment(
         )
     reply_message_id = _reply_pair(payload, _ATTACHMENT_PAYLOAD_KEYS)
     fallback_text = payload.get("reply_fallback_text")
+    # The wire re-send for a missing reply target composes the fallback
+    # into the caption, so the combined form must fit the caption bound
+    # too — the same fail-closed budget the text delivery path applies.
+    if reply_message_id is not None and (
+        len(REPLY_FALLBACK_TEMPLATE.format(quote=fallback_text, text=caption))
+        > CAPTION_CHARS_LIMIT
+    ):
+        raise AdapterPermanentError(
+            "Telegram reply fallback and caption exceed the "
+            f"{CAPTION_CHARS_LIMIT}-character caption bound"
+        )
     return descriptor, caption, reply_message_id, fallback_text
 
 
@@ -772,13 +784,13 @@ class TelegramAdapter(AdapterContract):
 
         The bytes load from storage under one transfer permit and one
         policy deadline that also covers the wire call, so a slow upload
-        counts against the same budget as its fetch. Images travel as
-        photos and everything else as documents; content that fails to
-        load is a permanent refusal — storage re-verifies the association
-        and integrity on every load, and the refusal path never
-        substitutes bytes.
+        counts against the same budget as its fetch. Images within the
+        photo limits travel as photos, the rest as documents; content
+        that fails to load is a permanent refusal — storage re-verifies
+        the association and integrity on every load, and the refusal
+        path never substitutes bytes.
         """
-        descriptor, caption, reply_message_id, _reply_fallback_text = (
+        descriptor, caption, reply_message_id, reply_fallback_text = (
             delivery_attachment(result)
         )
         # Bound once before the awaits: stop() can null the session while
@@ -810,6 +822,7 @@ class TelegramAdapter(AdapterContract):
                         stored.data,
                         caption,
                         reply_message_id,
+                        reply_fallback_text,
                         timeout_seconds=seam.policy.transfer_timeout_seconds,
                     )
         except AttachmentContentUnavailableError as exc:

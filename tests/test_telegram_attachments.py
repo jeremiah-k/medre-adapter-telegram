@@ -728,18 +728,34 @@ def test_delivery_gate_bounds_the_caption():
                 )
             )
         )
+
+
+def test_delivery_gate_bounds_the_degraded_caption():
+    # The missing-target re-send composes the reply fallback into the
+    # caption, so the combined form must fit the caption bound too.
+    with pytest.raises(AdapterPermanentError):
+        delivery_attachment(
+            render_result(
+                payload=attachment_payload(
+                    retained_descriptor(),
+                    caption="x" * CAPTION_CHARS_LIMIT,
+                    reply_native_ref="12",
+                    reply_fallback_text="quote",
+                )
+            )
+        )
     descriptor, caption, reply, fallback = delivery_attachment(
         render_result(
             payload=attachment_payload(
                 retained_descriptor(),
-                caption="x" * CAPTION_CHARS_LIMIT,
+                caption="x" * (CAPTION_CHARS_LIMIT - 21),
                 reply_native_ref="12",
                 reply_fallback_text="quote",
             )
         )
     )
     assert descriptor.retained
-    assert caption == "x" * CAPTION_CHARS_LIMIT
+    assert caption == "x" * (CAPTION_CHARS_LIMIT - 21)
     assert reply == 12
     assert fallback == "quote"
 
@@ -766,6 +782,29 @@ async def test_deliver_sends_retained_bytes_through_the_seam():
     assert session.send_attachment.await_args.kwargs == {"timeout_seconds": 60.0}
     assert result.native_message_id == "77"
     assert result.confirmation_level == "remote_service"
+
+
+async def test_deliver_carries_the_reply_fallback_to_the_wire():
+    content = SimpleNamespace(
+        load_for_event=AsyncMock(
+            side_effect=lambda event_id, ref: StoredAttachmentContent(
+                content_ref=ref, size_bytes=5, data=b"bytes"
+            )
+        )
+    )
+    seam = attachment_seam(content=content)
+    session = SimpleNamespace(send_attachment=AsyncMock(return_value=sent_message()))
+    adapter, _ = build_adapter(attachments=seam, session=session)
+    payload = attachment_payload(
+        retained_descriptor(),
+        caption="cap",
+        reply_native_ref="12",
+        reply_fallback_text="quote",
+    )
+    await adapter.deliver(render_result(payload=payload))
+    args = session.send_attachment.await_args.args
+    assert args[5] == 12
+    assert args[6] == "quote"
 
 
 def real_signature_session():

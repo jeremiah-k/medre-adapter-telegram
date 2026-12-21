@@ -2299,6 +2299,46 @@ async def test_send_attachment_degrades_a_missing_reply_target(bot):
     assert second.kwargs["caption"] == "the caption"
 
 
+async def test_send_attachment_composes_the_reply_fallback_into_the_degraded_caption(
+    bot,
+):
+    from aiogram.exceptions import TelegramBadRequest
+    from medre.core.events.attachments import AttachmentDescriptor
+
+    from medre.adapters.telegram.config import REPLY_FALLBACK_TEMPLATE
+
+    session = make_session(bot)
+    bot.send_document.side_effect = [
+        TelegramBadRequest(
+            method=None, message="Bad Request: message to be replied not found"
+        ),
+        sent_document_message(),
+    ]
+    descriptor = AttachmentDescriptor(
+        kind="file",
+        filename="notes.txt",
+        mime_type="text/plain",
+        size_bytes=11,
+        content_ref="sha256:" + "b" * 64,
+    )
+    outcome = await session.send_attachment(
+        CHAT,
+        TOPIC,
+        descriptor,
+        b"bytes",
+        "the caption",
+        reply_message_id=555,
+        reply_fallback_text="Earlier topic",
+        timeout_seconds=60.0,
+    )
+    assert outcome.reply_degraded is True
+    _first, second = bot.send_document.await_args_list
+    assert second.kwargs["reply_parameters"] is None
+    assert second.kwargs["caption"] == REPLY_FALLBACK_TEMPLATE.format(
+        quote="Earlier topic", text="the caption"
+    )
+
+
 async def test_send_attachment_refusals_stay_terminal(bot):
     from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
     from medre.core.contracts import AdapterPermanentError, AdapterSendError

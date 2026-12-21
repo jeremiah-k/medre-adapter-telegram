@@ -298,19 +298,25 @@ class TelegramSession:
         data: bytes,
         caption: str,
         reply_message_id: int | None = None,
+        reply_fallback_text: str | None = None,
         *,
         timeout_seconds: float,
     ) -> SendOutcome:
         """Upload one retained attachment as a photo or document.
 
-        Images travel through ``sendPhoto``; every other descriptor kind
-        travels through ``sendDocument``, which preserves the bytes
-        exactly and carries the source filename. The caption rides the
-        media call's own caption field (0-1024 characters, enforced by
-        the shared delivery gate), replies bind with the same
-        chat-scoped ``ReplyParameters`` as text sends, and a deleted
-        reply target degrades to the standalone re-send without
-        composing degraded body text — the caption already is the body.
+        Images within Telegram's photo limits travel through
+        ``sendPhoto``; every other descriptor kind — and images outside
+        the photo size or dimension bounds — travels through
+        ``sendDocument``, which preserves the bytes exactly and carries
+        the source filename. The caption rides the media call's own
+        caption field (0-1024 characters, enforced by the shared
+        delivery gate), replies bind with the same chat-scoped
+        ``ReplyParameters`` as text sends, and a deleted reply target
+        degrades to one standalone re-send that composes the budgeted
+        ``reply_fallback_text`` into the caption in the renderer's
+        inline ``[replying to: ...]`` shape so the delivered media
+        keeps the reply context; any other refusal stays terminal, and
+        the outcome marks the re-send as ``reply_degraded``.
 
         The caller owns the transfer deadline (the attachment policy
         snapshot); *timeout_seconds* bounds the SDK call itself. Send
@@ -322,15 +328,16 @@ class TelegramSession:
             "image.jpg" if descriptor.kind == "image" else "attachment"
         )
         upload = BufferedInputFile(data, filename=filename)
-        wire_caption = caption or None
         request_timeout = max(1, int(timeout_seconds))
 
-        async def wire(reply_parameters: ReplyParameters | None) -> Message:
+        async def wire(
+            reply_parameters: ReplyParameters | None, caption_text: str
+        ) -> Message:
             if descriptor.kind == "image" and _photo_eligible(descriptor, data):
                 return await self.bot.send_photo(
                     chat,
                     upload,
-                    caption=wire_caption,
+                    caption=caption_text or None,
                     message_thread_id=topic,
                     parse_mode=None,
                     reply_parameters=reply_parameters,
@@ -339,7 +346,7 @@ class TelegramSession:
             return await self.bot.send_document(
                 chat,
                 upload,
-                caption=wire_caption,
+                caption=caption_text or None,
                 message_thread_id=topic,
                 parse_mode=None,
                 reply_parameters=reply_parameters,
@@ -350,12 +357,26 @@ class TelegramSession:
         reply_degraded = False
         try:
             try:
-                message = await wire(reply_parameters)
+                message = await wire(reply_parameters, caption)
             except TelegramBadRequest as exc:
                 if reply_parameters is None or REPLY_TARGET_MISSING not in str(exc):
                     raise
                 reply_degraded = True
-                message = await wire(None)
+                # The deleted target refused the reply; re-send the
+                # attachment standalone once, composing the budgeted
+                # reply fallback into the caption so the delivered media
+                # keeps the reply context. The renderer emits "" when
+                # the quote budget is 0 and the delivery gate passes the
+                # empty string through: only an absent fallback skips
+                # the wrapper.
+                degraded_caption = (
+                    REPLY_FALLBACK_TEMPLATE.format(
+                        quote=reply_fallback_text, text=caption
+                    )
+                    if reply_fallback_text is not None
+                    else caption
+                )
+                message = await wire(None, degraded_caption)
         except TelegramRetryAfter as exc:
             raise AdapterSendError(
                 "Telegram requested a retry delay", retry_after_seconds=exc.retry_after
