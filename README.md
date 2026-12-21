@@ -83,7 +83,23 @@ direction too: a native copy that lives in a forum topic refuses the
 chat-only route's native reply or reaction target and keeps the same
 inline forms.
 
-Deletes and attachments are outside this release.
+Deletes are outside this release.
+
+Attachments are in this release. An inbound photo, video, animation,
+audio, voice note, video note, or document becomes a canonical file
+event carrying its declared descriptor, its caption, and, for album
+members, the shared media group id — one event per member. While the
+runtime attachment policy is enabled, the bytes are fetched under the
+policy's transfer budget and stored for delivery; a disabled policy, a
+message recovered from history, a size above the policy's byte budget
+(including Telegram's own 20 MB download ceiling), or a fetch that is
+refused or keeps failing admits the same event with an honest
+unavailable descriptor instead. Outbound, a retained image that fits
+Telegram's photo limits travels as a photo; every other retained
+attachment travels as a document, which preserves the bytes exactly and
+carries the source filename. The caption and the reply context ride the
+same media message, and a deleted reply target degrades to one
+standalone re-send that keeps the reply context inline.
 
 A message from Matrix can appear as `[MA] River: See you at six`. Add an
 `origin_label` to the source adapter to show a name like `[MA] River/Workshop:`.
