@@ -553,11 +553,14 @@ async def test_non_transport_errors_propagate_outside_the_budget():
 
 async def test_duplicate_file_message_admission_is_idempotent():
     session = SimpleNamespace(fetch_attachment=AsyncMock(return_value=b"hello"))
-    adapter, _ = build_adapter(
+    adapter, admit = build_adapter(
         attachments=attachment_seam(),
         session=session,
         admit=AsyncMock(side_effect=DuplicateEventError("telegram:tg:-100:61")),
     )
+    # A prior delivery already recorded a fetch attempt; the duplicate
+    # admission must retire the ledger entry, not strand it.
+    adapter._fetch_attempts = {f"telegram:tg:{PLAIN}:61": 1}
     await adapter._on_update(
         SimpleNamespace(
             edited_message=None,
@@ -565,6 +568,13 @@ async def test_duplicate_file_message_admission_is_idempotent():
             message=media_message(document=document()),
         )
     )
+    # The media message reached admission and the duplicate path ran;
+    # a dropped message or a stranded attempt entry would fail here.
+    admit.assert_awaited_once()
+    (event, _), kwargs = admit_calls(admit)[-1]
+    assert event.event_id == f"telegram:tg:{PLAIN}:61"
+    assert kwargs["attachment"].data == b"hello"
+    assert adapter._fetch_attempts == {}
 
 
 async def test_caption_bodies_and_media_group_facts_ride_the_event():
