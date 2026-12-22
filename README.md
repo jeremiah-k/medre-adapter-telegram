@@ -89,8 +89,9 @@ Attachments are in this release. An inbound photo, video, animation,
 audio, voice note, video note, or document becomes a canonical file
 event carrying its declared descriptor, its caption, and, for album
 members, the shared media group id — one event per member. While the
-runtime attachment policy is enabled, the bytes are fetched under the
-policy's transfer budget and stored for delivery; a disabled policy, a
+runtime attachment policy (`attachments.enabled`) is enabled, the bytes
+are fetched under the policy's transfer budget and stored for delivery; a
+disabled policy, a
 message recovered from history, a size above the policy's byte budget
 (including Telegram's own 20 MB download ceiling), or a fetch that is
 refused or keeps failing admits the same event with an honest
