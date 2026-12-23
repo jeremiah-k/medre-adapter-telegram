@@ -102,6 +102,17 @@ medre config check --config connections.yaml
 medre adapters check --config connections.yaml
 ```
 
+## Options
+
+| Key              | Default          | What it changes                                                                       | When to touch it                                                         |
+| ---------------- | ---------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `chat_allowlist` | required         | The chats and topics (`CHAT_ID`, `CHAT_ID/TOPIC_ID`) this instance may read and write | Every route; discovered addresses only                                   |
+| `bot_token`      | empty            | The BotFather token; sensitive                                                        | Every deployment, through the environment override only                  |
+| `origin_label`   | empty            | Label for this origin in the attribution prefix the other transport renders           | Naming this chat in mixed bridges                                        |
+| `relay_prefix`   | composed default | Outbound attribution template; an explicit empty string disables the prefix           | Custom presentation                                                      |
+| `enabled`        | `true`           | Whether core starts this instance                                                     | Temporarily suspending one leg of a bridge                               |
+| `adapter_id`     | the instance key | Identifier used by environment overrides and routes                                   | Keep it identical to the instance key unless a layout requires otherwise |
+
 ## Pair with a second adapter
 
 Install the second adapter into the same environment with
